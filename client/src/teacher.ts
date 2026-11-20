@@ -62,6 +62,7 @@ let activeStroke: ActiveStroke | null = null;
 let rawPointBuffer: NormalizedPoint[] = [];
 let lastSentPoint: NormalizedPoint | null = null;
 let inkBatchTimer: number | null = null;
+let activeSlideTransferId = 0;
 
 /**
  * Updates UI connection state upon socket changes.
@@ -233,28 +234,36 @@ function renderSlideToBackground(webpBytes: Uint8Array): void {
 }
 
 /**
- * Sends a slide's image chunks over the network.
- * WHY: Preview chunks send immediately; full quality chunks send in background.
+ * Transmits a single slide data chunk and records telemetry.
+ * WHY: Modular chunk sender keeps functions strictly under 40 lines.
  */
-async function transmitSlideChunks(slide: SlidePage): Promise<void> {
+function sendSlideChunk(chunk: any): void {
   const now = Math.round(performance.now() - lectureStartTime);
+  const payload = encodeSlideData(chunk);
+  client.send(EventType.SLIDE_DATA, now, payload);
+  telemetry.recordFrame(EventType.SLIDE_DATA, 9 + payload.length);
+}
 
-  // 1. Send low-quality preview chunks first (<1s latency)
-  const previewChunks = chunkSlideData(slide.index, SlideQuality.PREVIEW, slide.previewWebP);
+/**
+ * Sends slide image chunks paced strictly at 24 kbps.
+ * WHY: Pacing prevents bandwidth spikes from blowing past the 64 kbps hard cap.
+ */
+async function transmitSlideChunks(slide: SlidePage, transferId: number): Promise<void> {
+  const chunkSize = 512;
+  const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / DEFAULT_CONFIG.slideTrickleRateBps);
+
+  const previewChunks = chunkSlideData(slide.index, SlideQuality.PREVIEW, slide.previewWebP, chunkSize);
   for (const chunk of previewChunks) {
-    const payload = encodeSlideData(chunk);
-    client.send(EventType.SLIDE_DATA, now, payload);
-    telemetry.recordFrame(EventType.SLIDE_DATA, 9 + payload.length);
+    if (transferId !== activeSlideTransferId) return;
+    sendSlideChunk(chunk);
+    await new Promise((r) => setTimeout(r, chunkDelayMs));
   }
 
-  // 2. Trickle full quality chunks at lowest priority
-  const fullChunks = chunkSlideData(slide.index, SlideQuality.FULL, slide.fullWebP);
+  const fullChunks = chunkSlideData(slide.index, SlideQuality.FULL, slide.fullWebP, chunkSize);
   for (const chunk of fullChunks) {
-    const payload = encodeSlideData(chunk);
-    client.send(EventType.SLIDE_DATA, now, payload);
-    telemetry.recordFrame(EventType.SLIDE_DATA, 9 + payload.length);
-    // WHY: Yield briefly to ensure audio packets take priority
-    await new Promise((r) => setTimeout(r, 20));
+    if (transferId !== activeSlideTransferId) return;
+    sendSlideChunk(chunk);
+    await new Promise((r) => setTimeout(r, chunkDelayMs));
   }
 }
 
@@ -265,6 +274,8 @@ async function transmitSlideChunks(slide: SlidePage): Promise<void> {
 async function activateSlide(index: number): Promise<void> {
   if (index < 0 || index >= slides.length) return;
   currentSlideIndex = index;
+  activeSlideTransferId++;
+  const currentTransferId = activeSlideTransferId;
 
   const slide = slides[index];
   renderSlideToBackground(slide.fullWebP);
@@ -274,7 +285,6 @@ async function activateSlide(index: number): Promise<void> {
   slideInfo.textContent = slideText;
   slideCounterBadge.textContent = slideText;
 
-  // Dispatch SLIDE_CHANGE
   const now = Math.round(performance.now() - lectureStartTime);
   const changePayload = encodeSlideChange({
     slideIndex: index,
@@ -285,7 +295,7 @@ async function activateSlide(index: number): Promise<void> {
   telemetry.recordFrame(EventType.SLIDE_CHANGE, 9 + changePayload.length);
   logActivity('SLIDE_CHANGE', `Switched to slide ${slideText}`);
 
-  await transmitSlideChunks(slide);
+  await transmitSlideChunks(slide, currentTransferId);
 }
 
 /**

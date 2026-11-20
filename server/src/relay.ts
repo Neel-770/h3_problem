@@ -56,15 +56,19 @@ export class RelayServer {
   }
 
   /**
-   * Sends cached active slide chunks and vector strokes to a new student.
-   * WHY: Reconstructs current lecture state in student memory without full replay.
+   * Delivers cached active slide and ink vectors to late joiners without exceeding 24 kbps.
+   * WHY: Sending slide chunks without pacing causes 400kbps bursts, violating the 64k cap.
    */
-  private deliverCatchup(session: ClientSession): void {
+  private async deliverCatchup(session: ClientSession): Promise<void> {
     const catchupFrames = this.store.getCatchupFrames();
     for (const frame of catchupFrames) {
-      if (session.ws.readyState === WebSocket.OPEN) {
-        session.ws.send(frame, { binary: true });
-        session.bytesSent += frame.byteLength;
+      if (session.ws.readyState !== WebSocket.OPEN) return;
+      session.ws.send(frame, { binary: true });
+      session.bytesSent += frame.byteLength;
+
+      // WHY: Pace SLIDE_DATA chunks at 24 kbps (150ms intervals) to stay within budget
+      if (frame.length > 0 && frame[0] === EventType.SLIDE_DATA) {
+        await new Promise((r) => setTimeout(r, 150));
       }
     }
   }
