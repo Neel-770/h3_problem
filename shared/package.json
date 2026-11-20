@@ -12,6 +12,7 @@
     }
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "test": "tsx --test test/protocol.test.ts"
   }
 }

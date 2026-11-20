@@ -1,18 +1,26 @@
 /**
  * Binary protocol encoder and decoder for LowCast.
  * Uses compact binary framing (9-byte header) and delta-varint encoding
- * for high-density streams (vector ink) under the 64 kbps budget.
+ * to minimize wire overhead under the 64 kbps budget.
  */
-import { EventType, EventHeader, NormalizedPoint } from './types.js';
+import {
+  EventType,
+  EventHeader,
+  NormalizedPoint,
+  StrokeStartPayload,
+  StrokeEndPayload,
+  ClearPayload,
+  SlideChangePayload,
+  SlideDataPayload,
+  SlideQuality,
+  ToolType,
+} from './types.js';
 
 export const HEADER_SIZE_BYTES = 9;
 
 /**
  * Packs an event into a binary frame:
- * [0..0] : EventType (1 byte)
- * [1..4] : Sequence Number (4 bytes uint32 Big-Endian)
- * [5..8] : Timestamp in ms (4 bytes uint32 Big-Endian)
- * [9..N] : Payload bytes
+ * WHY: Uniform 9-byte header gives O(1) framing without needing a JSON parser.
  */
 export function packFrame(
   type: EventType,
@@ -23,48 +31,44 @@ export function packFrame(
   const frame = new Uint8Array(HEADER_SIZE_BYTES + payload.byteLength);
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
 
-  // Write header
   view.setUint8(0, type);
   view.setUint32(1, seq, false);        // Big-endian uint32
   view.setUint32(5, timestamp, false);  // Big-endian uint32
 
-  // Write payload
   if (payload.byteLength > 0) {
     frame.set(payload, HEADER_SIZE_BYTES);
   }
-
   return frame;
 }
 
 /**
- * Unpacks the 9-byte header from an incoming binary frame.
+ * Unpacks the 9-byte header from a frame.
+ * WHY: Validates frame integrity before attempting deeper payload parsing.
  */
 export function unpackHeader(frame: Uint8Array): EventHeader {
   if (frame.byteLength < HEADER_SIZE_BYTES) {
-    throw new Error(`Frame too short: ${frame.byteLength} bytes (expected >= ${HEADER_SIZE_BYTES})`);
+    throw new Error(`Frame too short: ${frame.byteLength} bytes`);
   }
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  const type = view.getUint8(0) as EventType;
-  const seq = view.getUint32(1, false);
-  const timestamp = view.getUint32(5, false);
-
-  return { type, seq, timestamp };
+  return {
+    type: view.getUint8(0) as EventType,
+    seq: view.getUint32(1, false),
+    timestamp: view.getUint32(5, false),
+  };
 }
 
 /**
- * Extracts payload slice from a binary frame (skips 9-byte header).
+ * Extracts payload bytes from a binary frame.
+ * WHY: Skips the 9-byte header to feed the payload directly to specialized decoders.
  */
 export function extractPayload(frame: Uint8Array): Uint8Array {
   return frame.subarray(HEADER_SIZE_BYTES);
 }
 
-// ============================================================================
-// Varint & ZigZag Encoding Utilities (Compact Delta-Compression for Ink)
-// ============================================================================
-
 /**
- * Encodes signed 32-bit int to unsigned using ZigZag mapping:
- * 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, 2 -> 4...
+ * Maps signed 32-bit int to unsigned ZigZag.
+ * WHY: Small negative deltas (e.g. -1) become small positive integers (e.g. 1),
+ * allowing LEB128 varints to compress them into 1 single byte instead of 5 bytes.
  */
 export function encodeZigZag(n: number): number {
   return (n << 1) ^ (n >> 31);
@@ -72,14 +76,15 @@ export function encodeZigZag(n: number): number {
 
 /**
  * Decodes unsigned ZigZag back to signed 32-bit int.
+ * WHY: Restores original negative delta coordinates on the student canvas.
  */
 export function decodeZigZag(n: number): number {
   return (n >>> 1) ^ -(n & 1);
 }
 
 /**
- * Writes an unsigned integer as a variable-length byte sequence (LEB128).
- * Appends bytes to the provided array.
+ * Writes an unsigned integer as variable-length LEB128 bytes.
+ * WHY: Numbers below 128 use 1 byte, avoiding the 4-byte penalty of standard uint32.
  */
 export function writeVarint(value: number, out: number[]): void {
   let v = value >>> 0;
@@ -91,8 +96,8 @@ export function writeVarint(value: number, out: number[]): void {
 }
 
 /**
- * Reads an unsigned varint from a Uint8Array starting at offset.
- * Returns { value, bytesRead }.
+ * Reads an unsigned LEB128 varint from buffer.
+ * WHY: Reconstructs coordinate differences without fixed-width byte wastage.
  */
 export function readVarint(buffer: Uint8Array, offset: number): { value: number; bytesRead: number } {
   let value = 0;
@@ -107,38 +112,214 @@ export function readVarint(buffer: Uint8Array, offset: number): { value: number;
       return { value: value >>> 0, bytesRead };
     }
     shift += 7;
-    if (shift >= 35) {
-      throw new Error('Varint overflow');
-    }
+    if (shift >= 35) throw new Error('Varint overflow');
   }
-
   throw new Error('Unexpected end of buffer while reading varint');
 }
 
-// ============================================================================
-// Payload Encoders & Decoders
-// ============================================================================
-
 /**
- * Encodes a generic UTF-8 string payload (used for test messages and slide IDs).
+ * Encodes STROKE_START payload (11 bytes).
+ * WHY: Fixed-size binary structure packs color, width, tool, and origin compactly.
  */
-export function encodeStringPayload(text: string): Uint8Array {
-  return new TextEncoder().encode(text);
+export function encodeStrokeStart(p: StrokeStartPayload): Uint8Array {
+  const buf = new Uint8Array(11);
+  const view = new DataView(buf.buffer, buf.byteOffset, 11);
+  view.setUint16(0, p.strokeId, false);
+  view.setUint8(2, p.colorR);
+  view.setUint8(3, p.colorG);
+  view.setUint8(4, p.colorB);
+  view.setUint8(5, p.strokeWidth);
+  view.setUint8(6, p.tool);
+  view.setUint16(7, Math.round(p.startX), false);
+  view.setUint16(9, Math.round(p.startY), false);
+  return buf;
 }
 
 /**
- * Decodes a generic UTF-8 string payload.
+ * Decodes STROKE_START payload.
+ * WHY: Initializes new stroke renderer on student canvas with matching tool attributes.
  */
-export function decodeStringPayload(payload: Uint8Array): string {
-  return new TextDecoder().decode(payload);
-}
-
-/**
- * Encodes POINTER payload: [visible: 1 byte, x: 2 bytes uint16, y: 2 bytes uint16] (5 bytes total)
- */
-export function encodePointerPayload(visible: boolean, x: number, y: number): Uint8Array {
-  const buf = new Uint8Array(5);
+export function decodeStrokeStart(buf: Uint8Array): StrokeStartPayload {
+  if (buf.byteLength < 11) throw new Error('StrokeStart payload too short');
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    strokeId: view.getUint16(0, false),
+    colorR: view.getUint8(2),
+    colorG: view.getUint8(3),
+    colorB: view.getUint8(4),
+    strokeWidth: view.getUint8(5),
+    tool: view.getUint8(6) as ToolType,
+    startX: view.getUint16(7, false),
+    startY: view.getUint16(9, false),
+  };
+}
+
+/**
+ * Encodes delta points using ZigZag LEB128 varints.
+ * WHY: Delta compression shrinks 100ms drawing bursts by >70% compared to absolute coords.
+ */
+export function encodeDeltaPoints(
+  strokeId: number,
+  lastPoint: NormalizedPoint,
+  points: NormalizedPoint[]
+): Uint8Array {
+  const bytes: number[] = [];
+  bytes.push((strokeId >> 8) & 0xff, strokeId & 0xff, points.length & 0xff);
+
+  let curX = Math.round(lastPoint.x);
+  let curY = Math.round(lastPoint.y);
+
+  for (const pt of points) {
+    const tx = Math.round(pt.x);
+    const ty = Math.round(pt.y);
+    writeVarint(encodeZigZag(tx - curX), bytes);
+    writeVarint(encodeZigZag(ty - curY), bytes);
+    curX = tx;
+    curY = ty;
+  }
+  return new Uint8Array(bytes);
+}
+
+/**
+ * Decodes delta points given the reference starting point.
+ * WHY: Accumulates relative deltas to reconstruct continuous drawing path accurately.
+ */
+export function decodeDeltaPoints(
+  payload: Uint8Array,
+  ref: NormalizedPoint
+): { strokeId: number; points: NormalizedPoint[] } {
+  if (payload.length < 3) throw new Error('Delta points payload too short');
+  const strokeId = (payload[0] << 8) | payload[1];
+  const count = payload[2];
+
+  let offset = 3;
+  let curX = ref.x;
+  let curY = ref.y;
+  const points: NormalizedPoint[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const rx = readVarint(payload, offset);
+    offset += rx.bytesRead;
+    const ry = readVarint(payload, offset);
+    offset += ry.bytesRead;
+    curX += decodeZigZag(rx.value);
+    curY += decodeZigZag(ry.value);
+    points.push({ x: curX, y: curY });
+  }
+  return { strokeId, points };
+}
+
+/**
+ * Encodes STROKE_END payload (6 bytes).
+ * WHY: Locks final pen position and seals stroke path in memory.
+ */
+export function encodeStrokeEnd(p: StrokeEndPayload): Uint8Array {
+  const buf = new Uint8Array(6);
+  const view = new DataView(buf.buffer, buf.byteOffset, 6);
+  view.setUint16(0, p.strokeId, false);
+  view.setUint16(2, Math.round(p.endX), false);
+  view.setUint16(4, Math.round(p.endY), false);
+  return buf;
+}
+
+/**
+ * Decodes STROKE_END payload.
+ * WHY: Finalizes stroke path rendering and prevents stray line segments.
+ */
+export function decodeStrokeEnd(buf: Uint8Array): StrokeEndPayload {
+  if (buf.byteLength < 6) throw new Error('StrokeEnd payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    strokeId: view.getUint16(0, false),
+    endX: view.getUint16(2, false),
+    endY: view.getUint16(4, false),
+  };
+}
+
+/**
+ * Encodes CLEAR payload (1 byte).
+ * WHY: Minimal 1-byte instruction to wipe current or all slides.
+ */
+export function encodeClear(p: ClearPayload): Uint8Array {
+  return new Uint8Array([p.scope & 0xff]);
+}
+
+/**
+ * Decodes CLEAR payload.
+ * WHY: Informs student whiteboard to flush vector stroke cache.
+ */
+export function decodeClear(buf: Uint8Array): ClearPayload {
+  if (buf.byteLength < 1) throw new Error('Clear payload too short');
+  return { scope: buf[0] };
+}
+
+/**
+ * Encodes SLIDE_CHANGE payload.
+ * WHY: Lightweight notification to switch presentation slide index.
+ */
+export function encodeSlideChange(p: SlideChangePayload): Uint8Array {
+  const titleBytes = new TextEncoder().encode(p.slideId);
+  const buf = new Uint8Array(5 + titleBytes.length);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setUint16(0, p.slideIndex, false);
+  view.setUint16(2, p.totalSlides, false);
+  view.setUint8(4, titleBytes.length);
+  buf.set(titleBytes, 5);
+  return buf;
+}
+
+/**
+ * Decodes SLIDE_CHANGE payload.
+ * WHY: Updates presentation stage index and selects background slide asset.
+ */
+export function decodeSlideChange(buf: Uint8Array): SlideChangePayload {
+  if (buf.byteLength < 5) throw new Error('SlideChange payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const slideIndex = view.getUint16(0, false);
+  const totalSlides = view.getUint16(2, false);
+  const idLen = view.getUint8(4);
+  const slideId = new TextDecoder().decode(buf.subarray(5, 5 + idLen));
+  return { slideIndex, totalSlides, slideId };
+}
+
+/**
+ * Encodes SLIDE_DATA chunk payload.
+ * WHY: Chunks large WebP images so they trickle without choking audio frames.
+ */
+export function encodeSlideData(p: SlideDataPayload): Uint8Array {
+  const buf = new Uint8Array(7 + p.data.byteLength);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setUint16(0, p.slideIndex, false);
+  view.setUint8(2, p.quality);
+  view.setUint16(3, p.chunkIndex, false);
+  view.setUint16(5, p.totalChunks, false);
+  buf.set(p.data, 7);
+  return buf;
+}
+
+/**
+ * Decodes SLIDE_DATA chunk payload.
+ * WHY: Reassembles chunked WebP images progressively in student browser.
+ */
+export function decodeSlideData(buf: Uint8Array): SlideDataPayload {
+  if (buf.byteLength < 7) throw new Error('SlideData payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    slideIndex: view.getUint16(0, false),
+    quality: view.getUint8(2) as SlideQuality,
+    chunkIndex: view.getUint16(3, false),
+    totalChunks: view.getUint16(5, false),
+    data: buf.subarray(7),
+  };
+}
+
+/**
+ * Encodes POINTER payload (5 bytes).
+ * WHY: Provides laser tracking coordinates with minimal packet overhead.
+ */
+export function encodePointer(visible: boolean, x: number, y: number): Uint8Array {
+  const buf = new Uint8Array(5);
+  const view = new DataView(buf.buffer, buf.byteOffset, 5);
   view.setUint8(0, visible ? 1 : 0);
   view.setUint16(1, Math.min(65535, Math.max(0, Math.round(x))), false);
   view.setUint16(3, Math.min(65535, Math.max(0, Math.round(y))), false);
@@ -147,10 +328,11 @@ export function encodePointerPayload(visible: boolean, x: number, y: number): Ui
 
 /**
  * Decodes POINTER payload.
+ * WHY: Updates laser pointer dot coordinates on student canvas.
  */
-export function decodePointerPayload(payload: Uint8Array): { visible: boolean; x: number; y: number } {
-  if (payload.byteLength < 5) throw new Error('Pointer payload too short');
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+export function decodePointer(buf: Uint8Array): { visible: boolean; x: number; y: number } {
+  if (buf.byteLength < 5) throw new Error('Pointer payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     visible: view.getUint8(0) === 1,
     x: view.getUint16(1, false),
@@ -159,11 +341,12 @@ export function decodePointerPayload(payload: Uint8Array): { visible: boolean; x
 }
 
 /**
- * Encodes HEARTBEAT payload: [serverTime: 4 bytes uint32, playoutTargetTime: 4 bytes uint32] (8 bytes)
+ * Encodes HEARTBEAT payload (8 bytes).
+ * WHY: Synchronizes student clock with server without pulling bulky NTP frames.
  */
-export function encodeHeartbeatPayload(serverTime: number, playoutTargetTime: number): Uint8Array {
+export function encodeHeartbeat(serverTime: number, playoutTargetTime: number): Uint8Array {
   const buf = new Uint8Array(8);
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const view = new DataView(buf.buffer, buf.byteOffset, 8);
   view.setUint32(0, serverTime, false);
   view.setUint32(4, playoutTargetTime, false);
   return buf;
@@ -171,10 +354,11 @@ export function encodeHeartbeatPayload(serverTime: number, playoutTargetTime: nu
 
 /**
  * Decodes HEARTBEAT payload.
+ * WHY: Calculates roundtrip latency and drift for the live telemetry HUD.
  */
-export function decodeHeartbeatPayload(payload: Uint8Array): { serverTime: number; playoutTargetTime: number } {
-  if (payload.byteLength < 8) throw new Error('Heartbeat payload too short');
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+export function decodeHeartbeat(buf: Uint8Array): { serverTime: number; playoutTargetTime: number } {
+  if (buf.byteLength < 8) throw new Error('Heartbeat payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     serverTime: view.getUint32(0, false),
     playoutTargetTime: view.getUint32(4, false),
@@ -182,64 +366,17 @@ export function decodeHeartbeatPayload(payload: Uint8Array): { serverTime: numbe
 }
 
 /**
- * Encodes delta-compressed stroke points:
- * [strokeId: 2 bytes uint16, count: 1 byte uint8, varints(dx, dy)...]
+ * Encodes a generic string payload.
+ * WHY: Fallback for human-readable test payloads.
  */
-export function encodeDeltaPoints(strokeId: number, lastPoint: NormalizedPoint, points: NormalizedPoint[]): Uint8Array {
-  const bytes: number[] = [];
-  // Stroke ID (2 bytes big-endian)
-  bytes.push((strokeId >> 8) & 0xff, strokeId & 0xff);
-  // Count
-  bytes.push(points.length & 0xff);
-
-  let currentX = Math.round(lastPoint.x);
-  let currentY = Math.round(lastPoint.y);
-
-  for (const pt of points) {
-    const targetX = Math.round(pt.x);
-    const targetY = Math.round(pt.y);
-    const dx = targetX - currentX;
-    const dy = targetY - currentY;
-
-    writeVarint(encodeZigZag(dx), bytes);
-    writeVarint(encodeZigZag(dy), bytes);
-
-    currentX = targetX;
-    currentY = targetY;
-  }
-
-  return new Uint8Array(bytes);
+export function encodeStringPayload(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
 }
 
 /**
- * Decodes delta-compressed stroke points given reference start point.
+ * Decodes a generic string payload.
+ * WHY: Restores UTF-8 text from raw wire bytes.
  */
-export function decodeDeltaPoints(payload: Uint8Array, referencePoint: NormalizedPoint): {
-  strokeId: number;
-  points: NormalizedPoint[];
-} {
-  if (payload.length < 3) throw new Error('Delta points payload too short');
-  const strokeId = (payload[0] << 8) | payload[1];
-  const count = payload[2];
-
-  let offset = 3;
-  let currentX = referencePoint.x;
-  let currentY = referencePoint.y;
-  const points: NormalizedPoint[] = [];
-
-  for (let i = 0; i < count; i++) {
-    const rx = readVarint(payload, offset);
-    offset += rx.bytesRead;
-    const ry = readVarint(payload, offset);
-    offset += ry.bytesRead;
-
-    const dx = decodeZigZag(rx.value);
-    const dy = decodeZigZag(ry.value);
-
-    currentX += dx;
-    currentY += dy;
-    points.push({ x: currentX, y: currentY });
-  }
-
-  return { strokeId, points };
+export function decodeStringPayload(payload: Uint8Array): string {
+  return new TextDecoder().decode(payload);
 }

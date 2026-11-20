@@ -228,6 +228,24 @@ Initial client connection handshake.
 
 ---
 
+### 3.11 `SLIDE_DATA` (`0x0B`)
+Progressive, chunked WebP slide transmission. Low-quality preview arrives first (<1s), followed by full-quality background trickle.
+
+```
++-------------------+--------------------+------------------+-----------------------------+
+| Field             | Offset from Payload| Size / Type      | Description                 |
++-------------------+--------------------+------------------+-----------------------------+
+| slideIndex        | 0                  | 2 bytes (uint16) | Target slide index          |
+| quality           | 2                  | 1 byte  (uint8)  | 0: Preview (~2KB), 1: Full  |
+| chunkIndex        | 3                  | 2 bytes (uint16) | 0-indexed chunk number      |
+| totalChunks       | 5                  | 2 bytes (uint16) | Total chunks in this image  |
+| chunkData         | 7                  | Variable         | Raw WebP chunk bytes        |
++-------------------+--------------------+------------------+-----------------------------+
+```
+*Total Payload Size:* $7 + \text{chunkData.length}$ bytes (typically 512–1024 bytes per chunk).
+
+---
+
 ## 4. Bandwidth Budget Table (Real Numbers under 64 kbps)
 
 The table below breaks down the strict bit budget for continuous presentation under the **64,000 bps (8,000 bytes/sec)** hard ceiling:

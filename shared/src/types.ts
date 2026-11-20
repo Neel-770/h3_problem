@@ -1,5 +1,6 @@
 /**
  * Core type definitions for LowCast protocol, events, and telemetry.
+ * All binary representations are tailored for maximum byte compactness under 64 kbps.
  */
 
 /** Binary Event Type Discriminator (1 byte uint8) */
@@ -14,6 +15,20 @@ export enum EventType {
   SNAPSHOT      = 0x08,
   HEARTBEAT     = 0x09,
   JOIN          = 0x0A,
+  SLIDE_DATA    = 0x0B,
+}
+
+/** Slide image quality level (1 byte uint8) */
+export enum SlideQuality {
+  PREVIEW = 0, // WHY: Fast low-res preview arrives in <1s for instant student feedback
+  FULL    = 1, // WHY: Progressive full-res WebP trickles slowly in background
+}
+
+/** Drawing tool types (1 byte uint8) */
+export enum ToolType {
+  PEN         = 0,
+  HIGHLIGHTER = 1,
+  ERASER      = 2,
 }
 
 /** Participant connection role */
@@ -22,20 +37,11 @@ export enum Role {
   STUDENT = 'student',
 }
 
-/** Common header present on every wire event frame (9 bytes total) */
+/** Common header on every wire event frame (9 bytes total) */
 export interface EventHeader {
-  /** Event type identifier (1 byte uint8) */
   type: EventType;
-  /** Monotonically increasing sequence number assigned by server (4 bytes uint32) */
   seq: number;
-  /** Milliseconds since lecture start according to teacher clock (4 bytes uint32) */
   timestamp: number;
-}
-
-/** Parsed lecture event representation */
-export interface LectureEvent<T = Uint8Array> {
-  header: EventHeader;
-  payload: T;
 }
 
 /** Point in normalized space [0..65535] */
@@ -44,50 +50,66 @@ export interface NormalizedPoint {
   y: number;
 }
 
-/** STROKE_START payload structure */
+/** STROKE_START payload: 11 bytes fixed */
 export interface StrokeStartPayload {
-  strokeId: number;
-  colorRgb: number;     // 24-bit RGB (e.g. 0xFF0000 for red)
-  width: number;        // Line width in px
-  tool: number;         // 0 = pen, 1 = highlighter, 2 = eraser
-  startX: number;       // Normalized 0..65535
-  startY: number;       // Normalized 0..65535
+  strokeId: number;     // uint16
+  colorR: number;       // uint8
+  colorG: number;       // uint8
+  colorB: number;       // uint8
+  strokeWidth: number;  // uint8
+  tool: ToolType;       // uint8
+  startX: number;       // uint16
+  startY: number;       // uint16
 }
 
-/** STROKE_POINTS payload structure (delta encoded varints) */
+/** STROKE_POINTS payload: batched delta-encoded points */
 export interface StrokePointsPayload {
   strokeId: number;
   points: NormalizedPoint[];
 }
 
-/** STROKE_END payload structure */
+/** STROKE_END payload: 6 bytes fixed */
 export interface StrokeEndPayload {
-  strokeId: number;
-  endX: number;
-  endY: number;
+  strokeId: number;     // uint16
+  endX: number;         // uint16
+  endY: number;         // uint16
 }
 
-/** SLIDE_CHANGE payload structure */
+/** CLEAR payload: 1 byte fixed */
+export interface ClearPayload {
+  scope: number;        // uint8: 0 = current slide, 1 = all slides
+}
+
+/** SLIDE_CHANGE payload */
 export interface SlideChangePayload {
-  slideIndex: number;
-  totalSlides: number;
-  slideId: string;
+  slideIndex: number;   // uint16
+  totalSlides: number;  // uint16
+  slideId: string;      // UTF-8 identifier
 }
 
-/** POINTER payload structure */
+/** SLIDE_DATA chunk payload */
+export interface SlideDataPayload {
+  slideIndex: number;   // uint16
+  quality: SlideQuality;// uint8
+  chunkIndex: number;   // uint16
+  totalChunks: number;  // uint16
+  data: Uint8Array;     // WebP raw image chunk bytes
+}
+
+/** POINTER payload */
 export interface PointerPayload {
   visible: boolean;
   x: number;
   y: number;
 }
 
-/** HEARTBEAT payload structure */
+/** HEARTBEAT payload */
 export interface HeartbeatPayload {
   serverTime: number;
   playoutTargetTime: number;
 }
 
-/** Telemetry snapshot reported and rendered on UI */
+/** Telemetry metrics reported and rendered on UI */
 export interface TelemetryMetrics {
   audioKbps: number;
   inkKbps: number;

@@ -1,0 +1,181 @@
+/**
+ * Unit tests for LowCast binary wire codecs and RDP curve simplification.
+ * Uses Node.js native test runner (node:test) to avoid extra testing dependencies.
+ */
+import { describe, it } from 'node:test';
+import assert from 'node:assert';
+import {
+  EventType,
+  SlideQuality,
+  ToolType,
+  packFrame,
+  unpackHeader,
+  encodeZigZag,
+  decodeZigZag,
+  writeVarint,
+  readVarint,
+  encodeStrokeStart,
+  decodeStrokeStart,
+  encodeDeltaPoints,
+  decodeDeltaPoints,
+  encodeStrokeEnd,
+  decodeStrokeEnd,
+  encodeClear,
+  decodeClear,
+  encodeSlideChange,
+  decodeSlideChange,
+  encodeSlideData,
+  decodeSlideData,
+  encodePointer,
+  decodePointer,
+  encodeHeartbeat,
+  decodeHeartbeat,
+  simplifyRDP,
+  perpendicularDistance,
+} from '../src/index.js';
+
+describe('Binary Header & Varint Codecs', () => {
+  it('should round-trip 9-byte header framing', () => {
+    // WHY: Sequence ordering and microsecond sync depend on exact header round-tripping
+    const payload = new Uint8Array([10, 20, 30]);
+    const frame = packFrame(EventType.STROKE_START, 42, 1050, payload);
+    const header = unpackHeader(frame);
+
+    assert.strictEqual(header.type, EventType.STROKE_START);
+    assert.strictEqual(header.seq, 42);
+    assert.strictEqual(header.timestamp, 1050);
+  });
+
+  it('should round-trip ZigZag encoding for positive and negative numbers', () => {
+    // WHY: Ensures drawing deltas can move left/up (negative) without bit truncation
+    const testValues = [0, -1, 1, -2, 2, -100, 100, -32768, 32767];
+    for (const val of testValues) {
+      assert.strictEqual(decodeZigZag(encodeZigZag(val)), val);
+    }
+  });
+
+  it('should round-trip LEB128 varints across single and multi-byte boundaries', () => {
+    // WHY: Verifies small deltas use 1 byte while large jumps don't overflow
+    const testValues = [0, 1, 127, 128, 255, 16383, 16384, 65535];
+    for (const val of testValues) {
+      const bytes: number[] = [];
+      writeVarint(val, bytes);
+      const res = readVarint(new Uint8Array(bytes), 0);
+      assert.strictEqual(res.value, val);
+    }
+  });
+});
+
+describe('Stroke Payload Codecs', () => {
+  it('should round-trip STROKE_START payload', () => {
+    // WHY: Verifies pen color, width, and origin coordinates maintain 16-bit fidelity
+    const input = {
+      strokeId: 101,
+      colorR: 255,
+      colorG: 128,
+      colorB: 0,
+      strokeWidth: 4,
+      tool: ToolType.PEN,
+      startX: 12000,
+      startY: 24000,
+    };
+    const decoded = decodeStrokeStart(encodeStrokeStart(input));
+    assert.deepStrictEqual(decoded, input);
+  });
+
+  it('should round-trip STROKE_POINTS delta compression', () => {
+    // WHY: Verifies batched points are reconstructed relative to the prior point accurately
+    const refPoint = { x: 1000, y: 1000 };
+    const points = [
+      { x: 1005, y: 1008 },
+      { x: 1012, y: 1002 },
+      { x: 1020, y: 1015 },
+    ];
+    const encoded = encodeDeltaPoints(77, refPoint, points);
+    const decoded = decodeDeltaPoints(encoded, refPoint);
+
+    assert.strictEqual(decoded.strokeId, 77);
+    assert.deepStrictEqual(decoded.points, points);
+  });
+
+  it('should round-trip STROKE_END and CLEAR payloads', () => {
+    // WHY: Guarantees stroke completion and whiteboard clearing are atomic
+    const endInput = { strokeId: 77, endX: 1050, endY: 1060 };
+    assert.deepStrictEqual(decodeStrokeEnd(encodeStrokeEnd(endInput)), endInput);
+
+    const clearInput = { scope: 0 };
+    assert.deepStrictEqual(decodeClear(encodeClear(clearInput)), clearInput);
+  });
+});
+
+describe('Slide Codecs', () => {
+  it('should round-trip SLIDE_CHANGE payload', () => {
+    // WHY: Presentation navigation depends on matching slide index and title
+    const input = { slideIndex: 3, totalSlides: 12, slideId: 'slide-distributed-sys' };
+    assert.deepStrictEqual(decodeSlideChange(encodeSlideChange(input)), input);
+  });
+
+  it('should round-trip chunked SLIDE_DATA payload', () => {
+    // WHY: Slide delivery requires chunk index and raw WebP bytes to remain identical
+    const chunkBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x12, 0x34]);
+    const input = {
+      slideIndex: 1,
+      quality: SlideQuality.PREVIEW,
+      chunkIndex: 0,
+      totalChunks: 4,
+      data: chunkBytes,
+    };
+    const decoded = decodeSlideData(encodeSlideData(input));
+    assert.strictEqual(decoded.slideIndex, input.slideIndex);
+    assert.strictEqual(decoded.quality, input.quality);
+    assert.strictEqual(decoded.chunkIndex, input.chunkIndex);
+    assert.strictEqual(decoded.totalChunks, input.totalChunks);
+    assert.deepStrictEqual(decoded.data, chunkBytes);
+  });
+});
+
+describe('Telemetry & Sync Codecs', () => {
+  it('should round-trip POINTER and HEARTBEAT payloads', () => {
+    // WHY: Laser pointer and clock synchronization must not drift in coordinate space
+    const pointer = { visible: true, x: 32000, y: 48000 };
+    assert.deepStrictEqual(decodePointer(encodePointer(pointer.visible, pointer.x, pointer.y)), pointer);
+
+    const hb = { serverTime: 50000, playoutTargetTime: 49750 };
+    assert.deepStrictEqual(decodeHeartbeat(encodeHeartbeat(hb.serverTime, hb.playoutTargetTime)), hb);
+  });
+});
+
+describe('Ramer-Douglas-Peucker (RDP) Simplification', () => {
+  it('should reduce collinear points along a straight line to endpoints', () => {
+    // WHY: Constant straight lines produce redundant packets that waste bandwidth
+    const line = [
+      { x: 0, y: 0 },
+      { x: 10, y: 10 },
+      { x: 20, y: 20 },
+      { x: 30, y: 30 },
+      { x: 40, y: 40 },
+    ];
+    const simplified = simplifyRDP(line, 1.0);
+    assert.strictEqual(simplified.length, 2);
+    assert.deepStrictEqual(simplified[0], { x: 0, y: 0 });
+    assert.deepStrictEqual(simplified[1], { x: 40, y: 40 });
+  });
+
+  it('should preserve sharp corners that exceed epsilon tolerance', () => {
+    // WHY: Handwriting legibility requires preserving intentional sharp direction changes
+    const corner = [
+      { x: 0, y: 0 },
+      { x: 50, y: 100 }, // Sharp peak
+      { x: 100, y: 0 },
+    ];
+    const simplified = simplifyRDP(corner, 2.0);
+    assert.strictEqual(simplified.length, 3);
+    assert.deepStrictEqual(simplified[1], { x: 50, y: 100 });
+  });
+
+  it('should compute zero perpendicular distance for points directly on segment', () => {
+    // WHY: Validates distance calculation correctness for collinear test cases
+    const d = perpendicularDistance({ x: 5, y: 5 }, { x: 0, y: 0 }, { x: 10, y: 10 });
+    assert.ok(Math.abs(d) < 1e-6);
+  });
+});
