@@ -20,6 +20,7 @@ import { NetworkClient } from './network.js';
 import { TelemetryTracker } from './telemetry.js';
 import { SlidePage, processImageFile, processPdfFile, chunkSlideData } from './slides.js';
 import { saveSession, loadSession, clearSession } from './storage.js';
+import { getCurrentSession, signOut } from './auth.js';
 import {
   normalizePoint,
   formatStrokeColor,
@@ -31,6 +32,9 @@ import {
 
 // DOM elements
 const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
+const userBadge = document.getElementById('user-badge') as HTMLSpanElement | null;
+const roomBadge = document.getElementById('room-badge') as HTMLSpanElement | null;
+const btnSignOut = document.getElementById('btn-sign-out') as HTMLButtonElement | null;
 const statInkKbps = document.getElementById('stat-ink-kbps') as HTMLSpanElement;
 const statSlideKbps = document.getElementById('stat-slide-kbps') as HTMLSpanElement;
 const statTotalKbps = document.getElementById('stat-total-kbps') as HTMLSpanElement;
@@ -48,6 +52,20 @@ const inkCanvas = document.getElementById('ink-canvas') as HTMLCanvasElement;
 
 const slideCtx = slideCanvas.getContext('2d')!;
 const inkCtx = inkCanvas.getContext('2d')!;
+
+// Session & User Setup
+const session = getCurrentSession();
+if (session && session.user) {
+  if (userBadge) userBadge.textContent = `👨‍🏫 ${session.user.name}`;
+  if (roomBadge) roomBadge.textContent = `Room: ${session.user.roomCode || 'room-101'}`;
+}
+
+if (btnSignOut) {
+  btnSignOut.addEventListener('click', () => {
+    signOut();
+    window.location.href = '/';
+  });
+}
 
 // State variables
 const client = new NetworkClient('teacher');
@@ -234,18 +252,42 @@ function clearWhiteboard(): void {
   });
 }
 
+let activeTeacherRenderIndex = -1;
+let saveSessionTimer: number | null = null;
+
+/**
+ * Debounces presentation state saving to IndexedDB.
+ * WHY: Avoids redundant heavy IndexedDB writes during rapid slide switching.
+ */
+function debouncedSaveSession(): void {
+  if (saveSessionTimer) clearTimeout(saveSessionTimer);
+  saveSessionTimer = window.setTimeout(() => {
+    saveSession({
+      slides,
+      currentSlideIndex,
+      slideStrokes: Array.from(slideStrokes.entries()),
+    });
+  }, 300);
+}
+
 /**
  * Renders slide WebP binary to background canvas.
  * WHY: Keeps slide rendering on separate layer underneath interactive pen strokes.
+ * Discards stale out-of-order renders if teacher rapidly clicks next/prev.
  */
-function renderSlideToBackground(webpBytes: Uint8Array): void {
+function renderSlideToBackground(webpBytes: Uint8Array, slideIndex: number): void {
+  activeTeacherRenderIndex = slideIndex;
   const blob = new Blob([webpBytes] as unknown as BlobPart[], { type: 'image/webp' });
   const url = URL.createObjectURL(blob);
   const img = new Image();
   img.onload = () => {
+    URL.revokeObjectURL(url);
+    if (activeTeacherRenderIndex !== slideIndex) return;
     slideCtx.fillStyle = '#ffffff';
     slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
     slideCtx.drawImage(img, 0, 0, slideCanvas.width, slideCanvas.height);
+  };
+  img.onerror = () => {
     URL.revokeObjectURL(url);
   };
   img.src = url;
@@ -264,8 +306,14 @@ function sendSlideChunk(chunk: any): void {
 
 /**
  * Determines the next slide and quality to trickle-transmit.
- * Priority: P0 (Active Slide Preview) > P1 (Active Slide Full) > P2 (Sequential Lookahead Prefetch).
- * WHY: Prefetching upcoming slides allows students to transition in 0ms!
+ * Hierarchy:
+ * P0: Active Slide Preview (instant visual feedback on current slide)
+ * P1: Active Slide Full (sharp visuals on current slide)
+ * P2: ALL Other Slides PREVIEWS (bidirectional lookahead/lookbehind)!
+ *     WHY: Previews are tiny (~4-6 KB). Prefetching all previews first guarantees
+ *     that ANY future slide flip (forward or backward) transitions in 0ms without delays!
+ * P3: Adjacent Slides Full (current + 1, current - 1)
+ * P4: Remaining Slides Full
  */
 function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } | null {
   if (slides.length === 0) return null;
@@ -281,15 +329,35 @@ function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } |
     return { slide: activeSlide, quality: SlideQuality.FULL };
   }
 
-  // 3. P2: Lookahead prefetch for upcoming slides (currentSlideIndex + 1 ... N)
-  for (let i = 1; i < slides.length; i++) {
-    const idx = (currentSlideIndex + i) % slides.length;
-    const nextSlide = slides[idx];
-    if (!transmittedQualities.has(`${nextSlide.index}-${SlideQuality.PREVIEW}`)) {
+  // 3. P2: Fast bidirectional PREVIEWS for ALL other slides!
+  for (let offset = 1; offset < slides.length; offset++) {
+    // Check next slide (+offset)
+    const nextIdx = (currentSlideIndex + offset) % slides.length;
+    const nextSlide = slides[nextIdx];
+    if (nextSlide && !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.PREVIEW}`)) {
       return { slide: nextSlide, quality: SlideQuality.PREVIEW };
     }
-    if (!transmittedQualities.has(`${nextSlide.index}-${SlideQuality.FULL}`)) {
+
+    // Check previous slide (-offset)
+    const prevIdx = (currentSlideIndex - offset + slides.length) % slides.length;
+    const prevSlide = slides[prevIdx];
+    if (prevSlide && !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.PREVIEW}`)) {
+      return { slide: prevSlide, quality: SlideQuality.PREVIEW };
+    }
+  }
+
+  // 4. P3: Full quality prefetch for adjacent and remaining slides
+  for (let offset = 1; offset < slides.length; offset++) {
+    const nextIdx = (currentSlideIndex + offset) % slides.length;
+    const nextSlide = slides[nextIdx];
+    if (nextSlide && !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.FULL}`)) {
       return { slide: nextSlide, quality: SlideQuality.FULL };
+    }
+
+    const prevIdx = (currentSlideIndex - offset + slides.length) % slides.length;
+    const prevSlide = slides[prevIdx];
+    if (prevSlide && !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.FULL}`)) {
+      return { slide: prevSlide, quality: SlideQuality.FULL };
     }
   }
 
@@ -298,50 +366,55 @@ function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } |
 
 /**
  * Continuous priority-based background slide trickle engine.
- * Paces slide transfers strictly at slideTrickleRateBps (32 kbps).
- * Preempts background transfers immediately if the teacher flips to an uncached slide.
+ * Paces slide transfers strictly at slideTrickleRateBps (56 kbps).
+ * Preempts background transfers immediately if the teacher flips to any other slide.
  */
 async function runSlideTrickleLoop(): Promise<void> {
   if (isTrickleLoopRunning) return;
   isTrickleLoopRunning = true;
 
-  const chunkSize = 1024;
-  const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / DEFAULT_CONFIG.slideTrickleRateBps);
+  try {
+    const chunkSize = 1024;
+    const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / DEFAULT_CONFIG.slideTrickleRateBps);
 
-  while (slides.length > 0) {
-    const task = getNextSlideToTransmit();
-    if (!task) {
-      await new Promise((r) => setTimeout(r, 250));
-      continue;
-    }
-
-    const { slide, quality } = task;
-    const dataBytes = quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
-    const chunks = chunkSlideData(slide.index, quality, dataBytes, chunkSize);
-
-    let allDispatched = true;
-    for (const chunk of chunks) {
-      // Preemption: if active slide changed and needs transmission, break immediately
-      const activeKeyPreview = `${currentSlideIndex}-${SlideQuality.PREVIEW}`;
-      const activeKeyFull = `${currentSlideIndex}-${SlideQuality.FULL}`;
-      if (
-        slide.index !== currentSlideIndex &&
-        (!transmittedQualities.has(activeKeyPreview) || !transmittedQualities.has(activeKeyFull))
-      ) {
-        allDispatched = false;
-        break;
+    while (slides.length > 0) {
+      const task = getNextSlideToTransmit();
+      if (!task) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
       }
 
-      sendSlideChunk(chunk);
-      await new Promise((r) => setTimeout(r, chunkDelayMs));
-    }
+      const { slide, quality } = task;
+      const dataBytes = quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
+      if (!dataBytes || dataBytes.byteLength === 0) {
+        transmittedQualities.add(`${slide.index}-${quality}`);
+        continue;
+      }
 
-    if (allDispatched) {
-      transmittedQualities.add(`${slide.index}-${quality}`);
+      const chunks = chunkSlideData(slide.index, quality, dataBytes, chunkSize);
+
+      let allDispatched = true;
+      for (const chunk of chunks) {
+        // INSTANT PREEMPTION: If active slide changed to ANY other slide, stop immediately!
+        // Never waste bandwidth sending an inactive slide when teacher is waiting on a new slide.
+        if (slide.index !== currentSlideIndex) {
+          allDispatched = false;
+          break;
+        }
+
+        sendSlideChunk(chunk);
+        await new Promise((r) => setTimeout(r, chunkDelayMs));
+      }
+
+      if (allDispatched) {
+        transmittedQualities.add(`${slide.index}-${quality}`);
+      }
     }
+  } catch (err) {
+    console.error('[Teacher] Slide trickle loop error:', err);
+  } finally {
+    isTrickleLoopRunning = false;
   }
-
-  isTrickleLoopRunning = false;
 }
 
 /**
@@ -353,7 +426,7 @@ function activateSlide(index: number): void {
   currentSlideIndex = index;
 
   const slide = slides[index];
-  renderSlideToBackground(slide.fullWebP);
+  renderSlideToBackground(slide.fullWebP, index);
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
 
   // Restore any previous strokes on this slide
@@ -378,12 +451,8 @@ function activateSlide(index: number): void {
   telemetry.recordFrame(EventType.SLIDE_CHANGE, 9 + changePayload.length);
   logActivity('SLIDE_CHANGE', `Switched to slide ${slideText}`);
 
-  // Save active presentation state to IndexedDB for seamless refresh restoration
-  saveSession({
-    slides,
-    currentSlideIndex,
-    slideStrokes: Array.from(slideStrokes.entries()),
-  });
+  // Save active presentation state to IndexedDB with debouncing
+  debouncedSaveSession();
 
   // Wake up or continue trickle loop
   runSlideTrickleLoop();

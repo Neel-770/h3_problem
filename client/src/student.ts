@@ -19,9 +19,13 @@ import {
 import { NetworkClient } from './network.js';
 import { TelemetryTracker } from './telemetry.js';
 import { formatStrokeColor, drawSegment, renderFullStroke, ActiveStroke } from './ink.js';
+import { getCurrentSession, signOut } from './auth.js';
 
 // DOM Elements
 const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
+const userBadge = document.getElementById('user-badge') as HTMLSpanElement | null;
+const roomBadge = document.getElementById('room-badge') as HTMLSpanElement | null;
+const btnSignOut = document.getElementById('btn-sign-out') as HTMLButtonElement | null;
 const studentEventLog = document.getElementById('student-event-log') as HTMLDivElement;
 const btnClearLog = document.getElementById('btn-clear-log') as HTMLButtonElement;
 const slideCanvas = document.getElementById('slide-canvas') as HTMLCanvasElement;
@@ -38,6 +42,20 @@ const statLoss = document.getElementById('stat-loss') as HTMLSpanElement;
 
 const slideCtx = slideCanvas.getContext('2d')!;
 const inkCtx = inkCanvas.getContext('2d')!;
+
+// Session & User Setup
+const session = getCurrentSession();
+if (session && session.user) {
+  if (userBadge) userBadge.textContent = `🧑‍🎓 ${session.user.name}`;
+  if (roomBadge) roomBadge.textContent = `Room: ${session.user.roomCode || 'room-101'}`;
+}
+
+if (btnSignOut) {
+  btnSignOut.addEventListener('click', () => {
+    signOut();
+    window.location.href = '/';
+  });
+}
 
 const telemetry = new TelemetryTracker();
 const client = new NetworkClient('student');
@@ -173,7 +191,13 @@ function handleSlideChange(header: EventHeader, payload: Uint8Array): void {
     logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} (Instant: Preview Cached)`);
   } else {
     // Wipe previous slide immediately so new slide's ink NEVER paints over old content
-    renderSlidePlaceholder(change.slideIndex + 1, change.totalSlides);
+    const qualMap = slideChunkStore.get(currentSlideIndex);
+    const prevChunks = qualMap?.get(SlideQuality.PREVIEW);
+    if (prevChunks && prevChunks.size > 0) {
+      renderSlidePlaceholder(change.slideIndex + 1, change.totalSlides, prevChunks.size, prevChunks.size + 1, 'Preview');
+    } else {
+      renderSlidePlaceholder(change.slideIndex + 1, change.totalSlides);
+    }
     logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} (Trickle Loading...)`);
   }
 }
@@ -184,6 +208,12 @@ function handleSlideChange(header: EventHeader, payload: Uint8Array): void {
  */
 function handleSlideData(header: EventHeader, payload: Uint8Array): void {
   const data = decodeSlideData(payload);
+
+  // 1. If full quality is already cached, or preview is already cached when data is preview, skip redundant work!
+  const existingCache = slideImageCache.get(data.slideIndex);
+  if (existingCache?.full) return;
+  if (data.quality === SlideQuality.PREVIEW && existingCache?.preview) return;
+
   if (!slideChunkStore.has(data.slideIndex)) {
     slideChunkStore.set(data.slideIndex, new Map());
   }
@@ -192,37 +222,54 @@ function handleSlideData(header: EventHeader, payload: Uint8Array): void {
     qualMap.set(data.quality, new Map());
   }
   const chunks = qualMap.get(data.quality)!;
+
+  // On chunk 0, if incomplete chunks were previously stored from an aborted transfer, reset to prevent corruption
+  if (data.chunkIndex === 0 && chunks.size > 0 && chunks.size < data.totalChunks) {
+    chunks.clear();
+  }
   chunks.set(data.chunkIndex, data.data);
 
   // If student is currently viewing this slide and neither full nor preview is rendered yet, show live progress!
-  const cached = slideImageCache.get(data.slideIndex);
-  if (data.slideIndex === currentSlideIndex && !cached?.full && !cached?.preview) {
+  if (data.slideIndex === currentSlideIndex && !existingCache?.full && !existingCache?.preview) {
     const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Visuals';
     renderSlidePlaceholder(data.slideIndex + 1, undefined, chunks.size, data.totalChunks, qName);
   }
 
-  // If all chunks arrived, assemble and cache image
+  // If all chunks arrived, verify completeness and assemble WebP
   if (chunks.size === data.totalChunks) {
-    assembleWebP(chunks, (img) => {
-      if (!slideImageCache.has(data.slideIndex)) {
-        slideImageCache.set(data.slideIndex, {});
+    let isComplete = true;
+    for (let i = 0; i < data.totalChunks; i++) {
+      if (!chunks.has(i)) {
+        isComplete = false;
+        break;
       }
-      const cacheEntry = slideImageCache.get(data.slideIndex)!;
-      if (data.quality === SlideQuality.FULL) {
-        cacheEntry.full = img;
-      } else {
-        cacheEntry.preview = img;
-      }
+    }
 
-      // If student is currently viewing this slide, update background
-      if (data.slideIndex === currentSlideIndex) {
-        if (data.quality === SlideQuality.FULL || !cacheEntry.full) {
-          renderImageToSlideCanvas(img);
-          const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Full';
-          logStudentEvent(header, `Rendered Slide #${data.slideIndex + 1} (${qName})`);
+    if (isComplete) {
+      assembleWebP(chunks, data.totalChunks, (img) => {
+        if (!slideImageCache.has(data.slideIndex)) {
+          slideImageCache.set(data.slideIndex, {});
         }
-      }
-    });
+        const cacheEntry = slideImageCache.get(data.slideIndex)!;
+        if (data.quality === SlideQuality.FULL) {
+          cacheEntry.full = img;
+        } else {
+          cacheEntry.preview = img;
+        }
+
+        // Clean up assembled chunks from memory to prevent memory leaks and re-assembly storms
+        qualMap.delete(data.quality);
+
+        // If student is currently viewing this slide, update background
+        if (data.slideIndex === currentSlideIndex) {
+          if (data.quality === SlideQuality.FULL || !cacheEntry.full) {
+            renderImageToSlideCanvas(img);
+            const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Full';
+            logStudentEvent(header, `Rendered Slide #${data.slideIndex + 1} (${qName})`);
+          }
+        }
+      });
+    }
   }
 }
 
@@ -230,10 +277,19 @@ function handleSlideData(header: EventHeader, payload: Uint8Array): void {
  * Merges chunks into a single WebP Blob and creates an HTMLImageElement.
  * WHY: Decouples binary reassembly from canvas painting.
  */
-function assembleWebP(chunks: Map<number, Uint8Array>, onLoaded: (img: HTMLImageElement) => void): void {
+function assembleWebP(
+  chunks: Map<number, Uint8Array>,
+  totalChunks: number,
+  onLoaded: (img: HTMLImageElement) => void
+): void {
   const sortedChunks: Uint8Array[] = [];
-  for (let i = 0; i < chunks.size; i++) {
-    sortedChunks.push(chunks.get(i)!);
+  for (let i = 0; i < totalChunks; i++) {
+    const c = chunks.get(i);
+    if (!c) {
+      console.warn(`[Student] Missing chunk ${i}/${totalChunks}`);
+      return;
+    }
+    sortedChunks.push(c);
   }
   const blob = new Blob(sortedChunks as unknown as BlobPart[], { type: 'image/webp' });
   const url = URL.createObjectURL(blob);
