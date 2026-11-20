@@ -14,10 +14,11 @@ import {
   decodeSlideData,
   decodePointer,
   decodeHeartbeat,
+  decodeClear,
 } from '@lowcast/shared';
 import { NetworkClient } from './network.js';
 import { TelemetryTracker } from './telemetry.js';
-import { formatStrokeColor, drawSegment, ActiveStroke } from './ink.js';
+import { formatStrokeColor, drawSegment, renderFullStroke, ActiveStroke } from './ink.js';
 
 // DOM Elements
 const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
@@ -43,7 +44,14 @@ const client = new NetworkClient('student');
 const studentStartTime = performance.now();
 
 // State
+interface CachedSlide {
+  preview?: HTMLImageElement;
+  full?: HTMLImageElement;
+}
+
 const activeStrokes = new Map<number, ActiveStroke>();
+const slideStrokes = new Map<number, ActiveStroke[]>();
+const slideImageCache = new Map<number, CachedSlide>();
 // slideIndex -> quality -> Map<chunkIndex, Uint8Array>
 const slideChunkStore = new Map<number, Map<SlideQuality, Map<number, Uint8Array>>>();
 let currentSlideIndex = 0;
@@ -76,22 +84,103 @@ function logStudentEvent(header: EventHeader, detail: string): void {
 }
 
 /**
+ * Renders an image element onto the background slide canvas.
+ */
+function renderImageToSlideCanvas(img: HTMLImageElement): void {
+  slideCtx.fillStyle = '#ffffff';
+  slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
+  slideCtx.imageSmoothingEnabled = true;
+  slideCtx.imageSmoothingQuality = 'high';
+  slideCtx.drawImage(img, 0, 0, slideCanvas.width, slideCanvas.height);
+}
+
+/**
+ * Renders an immediate slide transition placeholder while new slide image trickles in.
+ * WHY: Clears the old slide immediately and displays interactive streaming progress.
+ */
+function renderSlidePlaceholder(
+  slideNumber: number,
+  totalSlides?: number,
+  receivedChunks?: number,
+  totalChunks?: number,
+  qualityName?: string
+): void {
+  slideCtx.fillStyle = '#0f172a';
+  slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
+  slideCtx.fillStyle = '#38bdf8';
+  slideCtx.font = 'bold 26px sans-serif';
+  slideCtx.textAlign = 'center';
+  const label = totalSlides ? `Slide ${slideNumber} of ${totalSlides}` : `Slide ${slideNumber}`;
+  slideCtx.fillText(label, slideCanvas.width / 2, slideCanvas.height / 2 - 25);
+
+  if (totalChunks && receivedChunks !== undefined && totalChunks > 0) {
+    const pct = Math.min(100, Math.round((receivedChunks / totalChunks) * 100));
+    slideCtx.fillStyle = '#94a3b8';
+    slideCtx.font = '16px sans-serif';
+    slideCtx.fillText(`Streaming ${qualityName || 'slide'}... ${pct}% (${receivedChunks}/${totalChunks} chunks)`, slideCanvas.width / 2, slideCanvas.height / 2 + 15);
+
+    const barW = 240;
+    const barH = 6;
+    const barX = (slideCanvas.width - barW) / 2;
+    const barY = slideCanvas.height / 2 + 32;
+    slideCtx.fillStyle = '#334155';
+    slideCtx.fillRect(barX, barY, barW, barH);
+    slideCtx.fillStyle = '#38bdf8';
+    slideCtx.fillRect(barX, barY, (barW * pct) / 100, barH);
+  } else {
+    slideCtx.fillStyle = '#94a3b8';
+    slideCtx.font = '16px sans-serif';
+    slideCtx.fillText('Loading presentation visuals...', slideCanvas.width / 2, slideCanvas.height / 2 + 25);
+  }
+}
+
+/**
  * Handles SLIDE_CHANGE events from teacher.
- * WHY: Switches slide view and resets ink canvas for the new slide presentation.
+ * WHY: Switches slide view, checks cache for 0ms transitions, and isolates ink per slide.
  */
 function handleSlideChange(header: EventHeader, payload: Uint8Array): void {
   const change = decodeSlideChange(payload);
   currentSlideIndex = change.slideIndex;
 
+  // 1. Clear active ink layer for new slide
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
   activeStrokes.clear();
 
-  logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} ("${change.slideId}")`);
+  // 2. Restore any saved strokes belonging to this slide
+  const existingStrokes = slideStrokes.get(currentSlideIndex);
+  if (existingStrokes) {
+    for (const stroke of existingStrokes) {
+      renderFullStroke(inkCtx, stroke);
+      activeStrokes.set(stroke.id, stroke);
+    }
+  }
+
+  // 3. If teacher switched to whiteboard mode, paint clean white background
+  if (change.slideId === 'whiteboard') {
+    slideCtx.fillStyle = '#ffffff';
+    slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
+    logStudentEvent(header, 'Whiteboard Mode (Clean Canvas)');
+    return;
+  }
+
+  // 4. Check if slide image is already cached (instant 0ms transition!)
+  const cached = slideImageCache.get(currentSlideIndex);
+  if (cached?.full) {
+    renderImageToSlideCanvas(cached.full);
+    logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} (Instant: Full Cached)`);
+  } else if (cached?.preview) {
+    renderImageToSlideCanvas(cached.preview);
+    logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} (Instant: Preview Cached)`);
+  } else {
+    // Wipe previous slide immediately so new slide's ink NEVER paints over old content
+    renderSlidePlaceholder(change.slideIndex + 1, change.totalSlides);
+    logStudentEvent(header, `Slide ${change.slideIndex + 1}/${change.totalSlides} (Trickle Loading...)`);
+  }
 }
 
 /**
  * Reassembles chunked WebP images and renders to background canvas.
- * WHY: Preview renders immediately (<1s); full quality replaces it seamlessly.
+ * WHY: Preview renders immediately (<500ms); full quality replaces it seamlessly in background.
  */
 function handleSlideData(header: EventHeader, payload: Uint8Array): void {
   const data = decodeSlideData(payload);
@@ -105,19 +194,43 @@ function handleSlideData(header: EventHeader, payload: Uint8Array): void {
   const chunks = qualMap.get(data.quality)!;
   chunks.set(data.chunkIndex, data.data);
 
-  // If all chunks arrived, combine and render
-  if (chunks.size === data.totalChunks && data.slideIndex === currentSlideIndex) {
-    assembleAndRenderWebP(chunks);
-    const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Full';
-    logStudentEvent(header, `Rendered Slide #${data.slideIndex + 1} (${qName} Quality)`);
+  // If student is currently viewing this slide and neither full nor preview is rendered yet, show live progress!
+  const cached = slideImageCache.get(data.slideIndex);
+  if (data.slideIndex === currentSlideIndex && !cached?.full && !cached?.preview) {
+    const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Visuals';
+    renderSlidePlaceholder(data.slideIndex + 1, undefined, chunks.size, data.totalChunks, qName);
+  }
+
+  // If all chunks arrived, assemble and cache image
+  if (chunks.size === data.totalChunks) {
+    assembleWebP(chunks, (img) => {
+      if (!slideImageCache.has(data.slideIndex)) {
+        slideImageCache.set(data.slideIndex, {});
+      }
+      const cacheEntry = slideImageCache.get(data.slideIndex)!;
+      if (data.quality === SlideQuality.FULL) {
+        cacheEntry.full = img;
+      } else {
+        cacheEntry.preview = img;
+      }
+
+      // If student is currently viewing this slide, update background
+      if (data.slideIndex === currentSlideIndex) {
+        if (data.quality === SlideQuality.FULL || !cacheEntry.full) {
+          renderImageToSlideCanvas(img);
+          const qName = data.quality === SlideQuality.PREVIEW ? 'Preview' : 'Full';
+          logStudentEvent(header, `Rendered Slide #${data.slideIndex + 1} (${qName})`);
+        }
+      }
+    });
   }
 }
 
 /**
- * Merges chunks into a single WebP Blob and paints background canvas.
- * WHY: Decouples slide decoding from main thread rendering.
+ * Merges chunks into a single WebP Blob and creates an HTMLImageElement.
+ * WHY: Decouples binary reassembly from canvas painting.
  */
-function assembleAndRenderWebP(chunks: Map<number, Uint8Array>): void {
+function assembleWebP(chunks: Map<number, Uint8Array>, onLoaded: (img: HTMLImageElement) => void): void {
   const sortedChunks: Uint8Array[] = [];
   for (let i = 0; i < chunks.size; i++) {
     sortedChunks.push(chunks.get(i)!);
@@ -126,9 +239,11 @@ function assembleAndRenderWebP(chunks: Map<number, Uint8Array>): void {
   const url = URL.createObjectURL(blob);
   const img = new Image();
   img.onload = () => {
-    slideCtx.fillStyle = '#ffffff';
-    slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
-    slideCtx.drawImage(img, 0, 0, slideCanvas.width, slideCanvas.height);
+    URL.revokeObjectURL(url);
+    onLoaded(img);
+  };
+  img.onerror = (err) => {
+    console.error('[Student] WebP image assembly failed:', err);
     URL.revokeObjectURL(url);
   };
   img.src = url;
@@ -148,6 +263,12 @@ function handleStrokeStart(payload: Uint8Array): void {
     points: [{ x: s.startX, y: s.startY }],
   };
   activeStrokes.set(s.strokeId, stroke);
+
+  // Record stroke under current active slide
+  if (!slideStrokes.has(currentSlideIndex)) {
+    slideStrokes.set(currentSlideIndex, []);
+  }
+  slideStrokes.get(currentSlideIndex)!.push(stroke);
 }
 
 /**
@@ -188,11 +309,23 @@ function handleStrokeEnd(payload: Uint8Array): void {
 
 /**
  * Handles CLEAR event from teacher.
- * WHY: Flushes current active drawing vectors when teacher wipes whiteboard.
+ * WHY: Flushes current active drawing vectors (scope=0) or resets entire presentation to white (scope=1).
  */
-function handleClear(): void {
+function handleClear(payload?: Uint8Array): void {
+  const scope = payload && payload.length > 0 ? decodeClear(payload).scope : 0;
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
   activeStrokes.clear();
+
+  if (scope === 1) {
+    // Teacher wiped all slides/presentation: reset student whiteboard to clean white
+    slideStrokes.clear();
+    slideImageCache.clear();
+    slideChunkStore.clear();
+    slideCtx.fillStyle = '#ffffff';
+    slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
+  } else {
+    slideStrokes.delete(currentSlideIndex);
+  }
 }
 
 /**
@@ -237,7 +370,7 @@ client.onFrame((header, payload, raw) => {
       handleStrokeEnd(payload);
       break;
     case EventType.CLEAR:
-      handleClear();
+      handleClear(payload);
       break;
     case EventType.POINTER:
       handlePointer(payload);

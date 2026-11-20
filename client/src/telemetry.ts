@@ -38,6 +38,7 @@ export class TelemetryTracker {
         this.inkBytes += byteCount;
         break;
       case EventType.SLIDE_CHANGE:
+      case EventType.SLIDE_DATA:
         this.slidesBytes += byteCount;
         break;
       case EventType.POINTER:

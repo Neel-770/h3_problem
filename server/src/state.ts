@@ -3,13 +3,14 @@
  * Tracks sequence numbers, active slide assets, and builds
  * catch-up snapshots for late-joining students.
  */
-import { EventType, EventHeader, unpackHeader, decodeSlideChange, decodeSlideData } from '@lowcast/shared';
+import { EventType, EventHeader, unpackHeader, decodeSlideChange, decodeSlideData, decodeClear } from '@lowcast/shared';
 
 export interface LectureState {
   currentSlideIndex: number;
   totalSlides: number;
   currentSlideId: string;
-  activeStrokes: Map<number, Uint8Array[]>;
+  lastSlideChangeFrame: Uint8Array | null;
+  slideStrokes: Map<number, Map<number, Uint8Array[]>>; // slideIndex -> strokeId -> frames
   slideChunks: Map<number, Map<string, Uint8Array>>; // slideIndex -> chunkKey -> frame
 }
 
@@ -20,7 +21,8 @@ export class LectureStore {
     currentSlideIndex: 0,
     totalSlides: 1,
     currentSlideId: 'slide-0',
-    activeStrokes: new Map(),
+    lastSlideChangeFrame: null,
+    slideStrokes: new Map(),
     slideChunks: new Map(),
   };
 
@@ -49,7 +51,7 @@ export class LectureStore {
     const payload = frame.subarray(9);
     switch (type) {
       case EventType.SLIDE_CHANGE:
-        this.handleSlideChange(payload);
+        this.handleSlideChange(payload, frame);
         break;
       case EventType.SLIDE_DATA:
         this.handleSlideData(payload, frame);
@@ -61,24 +63,35 @@ export class LectureStore {
       case EventType.STROKE_END:
         this.handleStrokeAppend(payload, frame);
         break;
-      case EventType.CLEAR:
-        this.state.activeStrokes.clear();
+      case EventType.CLEAR: {
+        const c = decodeClear(payload);
+        if (c.scope === 1) {
+          // Reset entire lecture presentation state and all ink
+          this.state.slideStrokes.clear();
+          this.state.slideChunks.clear();
+          this.state.lastSlideChangeFrame = null;
+          this.state.totalSlides = 1;
+          this.state.currentSlideIndex = 0;
+        } else {
+          this.state.slideStrokes.delete(this.state.currentSlideIndex);
+        }
         break;
+      }
       default:
         break;
     }
   }
 
   /**
-   * Caches current slide metadata and resets active drawing vectors.
-   * WHY: Previous slide strokes should not bleed into the newly displayed slide.
+   * Caches current slide metadata and updates active slide index.
+   * WHY: Keeps slide tracking aligned so strokes associate with correct slide.
    */
-  private handleSlideChange(payload: Uint8Array): void {
+  private handleSlideChange(payload: Uint8Array, frame: Uint8Array): void {
     const sc = decodeSlideChange(payload);
     this.state.currentSlideIndex = sc.slideIndex;
     this.state.totalSlides = sc.totalSlides;
     this.state.currentSlideId = sc.slideId;
-    this.state.activeStrokes.clear();
+    this.state.lastSlideChangeFrame = new Uint8Array(frame);
   }
 
   /**
@@ -96,12 +109,15 @@ export class LectureStore {
 
   /**
    * Registers a new active stroke in rolling state.
-   * WHY: Tracks ink elements so late joiners don't see an empty canvas.
+   * WHY: Tracks ink elements per slide so late joiners don't see an empty canvas.
    */
   private handleStrokeStart(payload: Uint8Array, frame: Uint8Array): void {
     if (payload.byteLength >= 2) {
       const strokeId = (payload[0] << 8) | payload[1];
-      this.state.activeStrokes.set(strokeId, [new Uint8Array(frame)]);
+      if (!this.state.slideStrokes.has(this.state.currentSlideIndex)) {
+        this.state.slideStrokes.set(this.state.currentSlideIndex, new Map());
+      }
+      this.state.slideStrokes.get(this.state.currentSlideIndex)!.set(strokeId, [new Uint8Array(frame)]);
     }
   }
 
@@ -112,7 +128,8 @@ export class LectureStore {
   private handleStrokeAppend(payload: Uint8Array, frame: Uint8Array): void {
     if (payload.byteLength >= 2) {
       const strokeId = (payload[0] << 8) | payload[1];
-      const strokeList = this.state.activeStrokes.get(strokeId);
+      const strokesMap = this.state.slideStrokes.get(this.state.currentSlideIndex);
+      const strokeList = strokesMap?.get(strokeId);
       if (strokeList) {
         strokeList.push(new Uint8Array(frame));
       }
@@ -121,23 +138,48 @@ export class LectureStore {
 
   /**
    * Generates catch-up frames for late joiners: current slide + active strokes.
-   * WHY: Late joiners must see the lecture state in <5 seconds without 30-min log replay.
+   * WHY: Late joiners must see the lecture state in <3 seconds without 30-min log replay.
+   * Order of delivery:
+   * 1. SLIDE_CHANGE (sets canvas slide number)
+   * 2. Preview WebP chunks (loads fast ~1s visual presentation preview)
+   * 3. Active strokes on current slide (renders all drawing annotations immediately)
+   * 4. Full WebP chunks (progressively trickles in background to upgrade sharpness)
    */
   public getCatchupFrames(): Uint8Array[] {
     const frames: Uint8Array[] = [];
 
-    // 1. Send all slide chunks for the current slide
+    // 1. Send active slide change first so student sets proper slide index
+    if (this.state.lastSlideChangeFrame) {
+      frames.push(this.state.lastSlideChangeFrame);
+    }
+
     const currentSlideChunks = this.state.slideChunks.get(this.state.currentSlideIndex);
+
+    // 2. Send PREVIEW chunks (quality = 0) first for instant visual feedback
     if (currentSlideChunks) {
-      for (const chunkFrame of currentSlideChunks.values()) {
-        frames.push(chunkFrame);
+      for (const [key, chunkFrame] of currentSlideChunks.entries()) {
+        if (key.startsWith('0-')) {
+          frames.push(chunkFrame);
+        }
       }
     }
 
-    // 2. Send all active strokes on the current slide in order
-    for (const strokeFrames of this.state.activeStrokes.values()) {
-      for (const f of strokeFrames) {
-        frames.push(f);
+    // 3. Send all active strokes on the current slide in order so drawings appear right away
+    const currentStrokes = this.state.slideStrokes.get(this.state.currentSlideIndex);
+    if (currentStrokes) {
+      for (const strokeFrames of currentStrokes.values()) {
+        for (const f of strokeFrames) {
+          frames.push(f);
+        }
+      }
+    }
+
+    // 4. Send FULL quality chunks (quality = 1) trickling in background
+    if (currentSlideChunks) {
+      for (const [key, chunkFrame] of currentSlideChunks.entries()) {
+        if (key.startsWith('1-')) {
+          frames.push(chunkFrame);
+        }
       }
     }
 

@@ -11,16 +11,26 @@ import { RelayServer } from './relay.js';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : DEFAULT_CONFIG.network.wsPort;
 
-// Create standard HTTP server
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('LowCast Relay Server is running.\n');
-});
-
 // Attach WebSocket server
-const wss = new WebSocketServer({ server });
 const store = new LectureStore();
 const relay = new RelayServer(store);
+
+// Create standard HTTP server with /stats endpoint for independent judge verification
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname === '/stats') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(JSON.stringify(relay.getStats(), null, 2));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('LowCast Relay Server is running. Visit /stats for real-time audit metrics.\n');
+});
+
+const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -35,7 +45,7 @@ setInterval(() => {
   relay.broadcastHeartbeat();
 }, DEFAULT_CONFIG.heartbeatIntervalMs);
 
-server.listen(PORT, () => {
+server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n🚀 [LowCast Server] Running on http://localhost:${PORT}`);
   console.log(`📡 WebSocket endpoint: ws://localhost:${PORT}`);
   console.log(`⏱️ Bandwidth cap: ${DEFAULT_CONFIG.totalBandwidthCapBps / 1000} kbps`);

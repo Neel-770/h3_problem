@@ -55,7 +55,7 @@ export const DEFAULT_CONFIG: SystemConfig = {
   coordinateSpace: 65535,          // 16-bit unsigned integer grid (0..65535)
   heartbeatIntervalMs: 1000,       // 1 second heartbeats
   lateJoinAudioHistorySec: 3.0,    // 3 seconds rolling audio buffer
-  slideTrickleRateBps: 24_000,     // 24 kbps slide background trickle
+  slideTrickleRateBps: 56_000,     // 56 kbps slide background trickle (maximizes bandwidth usage up to 64k cap)
 
   network: {
     wsPort: 4000,

@@ -6,6 +6,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      '@lowcast/shared': resolve(__dirname, '../shared/src/index.ts'),
+    },
+  },
   server: {
     port: 5173,
     strictPort: true,

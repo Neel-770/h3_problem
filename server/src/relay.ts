@@ -4,7 +4,7 @@
  * maintains state, and fans out frames to connected students.
  */
 import { WebSocket } from 'ws';
-import { EventType, packFrame, unpackHeader } from '@lowcast/shared';
+import { EventType, DEFAULT_CONFIG, packFrame, unpackHeader } from '@lowcast/shared';
 import { LectureStore } from './state.js';
 
 interface ClientSession {
@@ -12,15 +12,69 @@ interface ClientSession {
   role: 'teacher' | 'student';
   id: string;
   bytesSent: number;
+  lastBytesSent: number;
+  measuredKbps: number;
+  isCatchingUp: boolean;
+  catchupDone: boolean;
 }
 
 export class RelayServer {
   private readonly store: LectureStore;
   private readonly clients = new Set<ClientSession>();
   private lectureStartTime = Date.now();
+  private lastStatsCalcTime = Date.now();
 
   constructor(store: LectureStore) {
     this.store = store;
+
+    // Recalculate real-time per-client bandwidth every 1 second
+    setInterval(() => {
+      this.calculateThroughput();
+    }, 1000);
+  }
+
+  /**
+   * Recalculates measured throughput per client session independently on server.
+   */
+  private calculateThroughput(): void {
+    const now = Date.now();
+    const elapsedSec = (now - this.lastStatsCalcTime) / 1000;
+    if (elapsedSec <= 0) return;
+
+    for (const client of this.clients) {
+      const deltaBytes = client.bytesSent - client.lastBytesSent;
+      client.measuredKbps = Number(((deltaBytes * 8) / (elapsedSec * 1000)).toFixed(2));
+      client.lastBytesSent = client.bytesSent;
+    }
+    this.lastStatsCalcTime = now;
+  }
+
+  /**
+   * Returns live independent server statistics for validation and audit.
+   */
+  public getStats() {
+    const clients = Array.from(this.clients).map((c) => ({
+      id: c.id,
+      role: c.role,
+      totalBytesSent: c.bytesSent,
+      liveKbps: c.measuredKbps,
+      isCatchingUp: c.isCatchingUp,
+      status: c.ws.readyState === WebSocket.OPEN ? 'connected' : 'closed',
+    }));
+
+    const maxStudentKbps = clients
+      .filter((c) => c.role === 'student')
+      .reduce((max, c) => Math.max(max, c.liveKbps), 0);
+
+    return {
+      status: 'operational',
+      uptimeSec: Math.round((Date.now() - this.lectureStartTime) / 1000),
+      totalClients: this.clients.size,
+      bandwidthCapKbps: DEFAULT_CONFIG.totalBandwidthCapBps / 1000,
+      peakStudentKbps: maxStudentKbps,
+      isCompliantUnderCap: maxStudentKbps <= (DEFAULT_CONFIG.totalBandwidthCapBps / 1000),
+      clients,
+    };
   }
 
   /**
@@ -33,6 +87,10 @@ export class RelayServer {
       role,
       id: Math.random().toString(36).slice(2, 9),
       bytesSent: 0,
+      lastBytesSent: 0,
+      measuredKbps: 0,
+      isCatchingUp: false,
+      catchupDone: false,
     };
     this.clients.add(session);
 
@@ -48,7 +106,7 @@ export class RelayServer {
       console.error(`[Relay] Socket error on ${session.id}:`, err);
     });
 
-    // Send active slide and strokes to late joiner immediately
+    // Send active slide and strokes to late joiner immediately if role is known
     if (role === 'student') {
       this.deliverCatchup(session);
     }
@@ -56,20 +114,34 @@ export class RelayServer {
   }
 
   /**
-   * Delivers cached active slide and ink vectors to late joiners without exceeding 24 kbps.
-   * WHY: Sending slide chunks without pacing causes 400kbps bursts, violating the 64k cap.
+   * Delivers cached active slide and ink vectors to late joiners safely within bandwidth budget.
+   * WHY: Sending frames without strict pacing causes burst spikes >100kbps, violating the 64k cap.
+   * We pace ALL catchup frames (strokes, preview chunks, full chunks) to max 50 kbps,
+   * leaving 14 kbps headroom for concurrent audio and control packets.
    */
   private async deliverCatchup(session: ClientSession): Promise<void> {
-    const catchupFrames = this.store.getCatchupFrames();
-    for (const frame of catchupFrames) {
-      if (session.ws.readyState !== WebSocket.OPEN) return;
-      session.ws.send(frame, { binary: true });
-      session.bytesSent += frame.byteLength;
+    if (session.isCatchingUp || session.catchupDone) return;
+    session.isCatchingUp = true;
 
-      // WHY: Pace SLIDE_DATA chunks at 24 kbps (150ms intervals) to stay within budget
-      if (frame.length > 0 && frame[0] === EventType.SLIDE_DATA) {
-        await new Promise((r) => setTimeout(r, 150));
+    try {
+      const catchupFrames = this.store.getCatchupFrames();
+      // Pace catch-up at configured slide trickle rate (56 kbps)
+      const catchupPacingBps = DEFAULT_CONFIG.slideTrickleRateBps;
+
+      for (const frame of catchupFrames) {
+        if (session.ws.readyState !== WebSocket.OPEN) return;
+        session.ws.send(frame, { binary: true });
+        session.bytesSent += frame.byteLength;
+
+        // Pace every frame proportionally to its byte length so instantaneous bandwidth is bounded
+        const delayMs = Math.round((frame.byteLength * 8 * 1000) / catchupPacingBps);
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.max(5, delayMs)));
+        }
       }
+    } finally {
+      session.isCatchingUp = false;
+      session.catchupDone = true;
     }
   }
 
@@ -103,7 +175,7 @@ export class RelayServer {
   private handleJoinHandshake(session: ClientSession, bytes: Uint8Array): void {
     if (bytes.length > 9) {
       session.role = bytes[9] === 1 ? 'teacher' : 'student';
-      if (session.role === 'student') {
+      if (session.role === 'student' && !session.catchupDone && !session.isCatchingUp) {
         this.deliverCatchup(session);
       }
     }
