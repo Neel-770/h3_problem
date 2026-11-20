@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LowCast — 64 kbps Live Lecture System</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">📡 LowCast</div>
+      <span class="badge badge-connected">Hard 64 kbps Cap</span>
+    </header>
+
+    <main class="container">
+      <div class="card" style="text-align: center; padding: 3rem 1.5rem;">
+        <h1 style="font-size: 2.25rem; margin-bottom: 0.75rem;">LowCast Live Lecture System</h1>
+        <p style="color: var(--text-muted); max-width: 650px; margin: 0 auto 2rem auto;">
+          Delivers live synchronous lectures under a strict <strong>64 kbps</strong> bandwidth ceiling by eliminating video and synchronizing vector ink, compressed audio, and trickle-fed slides.
+        </p>
+
+        <div style="display: flex; justify-content: center; gap: 1.5rem;">
+          <a href="/teacher.html" class="btn" style="text-decoration: none; padding: 0.75rem 2rem; font-size: 1.1rem;">
+            👨‍🏫 Open Teacher Workspace
+          </a>
+          <a href="/student.html" class="btn btn-secondary" style="text-decoration: none; padding: 0.75rem 2rem; font-size: 1.1rem;">
+            🧑‍🎓 Open Student Viewer
+          </a>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem;">
+        <div class="card">
+          <h3 style="color: var(--accent-cyan); margin-bottom: 0.5rem;">⚡ 64 kbps Strict Budget</h3>
+          <p style="color: var(--text-muted); font-size: 0.9rem;">
+            Prioritized bandwidth governor: Audio (P0) > Control (P1) > Vector Ink (P2) > Slides (P3).
+          </p>
+        </div>
+        <div class="card">
+          <h3 style="color: var(--accent-cyan); margin-bottom: 0.5rem;">⏱️ &lt; 300 ms Audio-Ink Drift</h3>
+          <p style="color: var(--text-muted); font-size: 0.9rem;">
+            Audio serves as master clock. Vector strokes and slides schedule against audio playback with a 250 ms playout buffer.
+          </p>
+        </div>
+        <div class="card">
+          <h3 style="color: var(--accent-cyan); margin-bottom: 0.5rem;">🔄 &lt; 5s Late Join Recovery</h3>
+          <p style="color: var(--text-muted); font-size: 0.9rem;">
+            Late joining students receive a fast rolling snapshot containing current slide and ink without downloading entire lecture history.
+          </p>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

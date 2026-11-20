@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LowCast — Student Viewer</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">🧑‍🎓 LowCast Student Viewer</div>
+      <div style="display: flex; gap: 1rem; align-items: center;">
+        <span id="conn-status" class="badge badge-disconnected">Connecting...</span>
+        <a href="/" style="color: var(--text-muted); text-decoration: none; font-size: 0.9rem;">Exit</a>
+      </div>
+    </header>
+
+    <!-- Real-time telemetry bar required by prompt -->
+    <div class="telemetry-bar">
+      <div class="telemetry-item">
+        <span class="telemetry-label">Total Bandwidth:</span>
+        <span id="stat-total-kbps" class="telemetry-value">0.00 kbps</span>
+        <span style="color: var(--text-muted); font-size: 0.75rem;">/ 64 kbps</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Audio:</span>
+        <span id="stat-audio-kbps" class="telemetry-value">0.00 kbps</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Ink:</span>
+        <span id="stat-ink-kbps" class="telemetry-value">0.00 kbps</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Slides:</span>
+        <span id="stat-slides-kbps" class="telemetry-value">0.00 kbps</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Control:</span>
+        <span id="stat-control-kbps" class="telemetry-value">0.00 kbps</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Clock Drift:</span>
+        <span id="stat-drift-ms" class="telemetry-value">0 ms</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Buffer:</span>
+        <span id="stat-buffer-ms" class="telemetry-value">250 ms</span>
+      </div>
+      <div class="telemetry-item">
+        <span class="telemetry-label">Packet Loss:</span>
+        <span id="stat-loss" class="telemetry-value">0.0%</span>
+      </div>
+    </div>
+
+    <main class="container">
+      <div class="card">
+        <h2 style="font-size: 1.25rem; margin-bottom: 0.5rem;">Live Event Stream (Binary Frame Receiver)</h2>
+        <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1rem;">
+          Real-time events dispatched from teacher, validated with sequence numbering and audio-clock synchronization.
+        </p>
+
+        <div style="display: flex; gap: 0.75rem; margin-bottom: 1rem;">
+          <button id="btn-clear-log" class="btn btn-secondary">Clear Received Events</button>
+        </div>
+
+        <div>
+          <h4 style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 0.5rem;">Incoming Events Feed:</h4>
+          <div id="student-event-log" class="log-box"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="font-size: 1rem; margin-bottom: 0.5rem; color: var(--accent-cyan);">Synchronized Presentation Canvas</h3>
+        <canvas id="student-canvas" class="whiteboard" width="1280" height="720"></canvas>
+      </div>
+    </main>
+
+    <script type="module" src="/src/student.ts"></script>
+  </body>
+</html>

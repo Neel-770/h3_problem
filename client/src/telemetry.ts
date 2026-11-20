@@ -1,0 +1,113 @@
+/**
+ * Real-time telemetry calculator for LowCast.
+ * Tracks per-stream throughput (audio, ink, slides, control),
+ * total throughput vs cap, clock drift, buffer levels, and packet loss.
+ */
+import { EventType, TelemetryMetrics, DEFAULT_CONFIG } from '@lowcast/shared';
+
+export class TelemetryTracker {
+  private audioBytes = 0;
+  private inkBytes = 0;
+  private slidesBytes = 0;
+  private controlBytes = 0;
+  private lastCalculationTime = performance.now();
+
+  private audioKbps = 0;
+  private inkKbps = 0;
+  private slidesKbps = 0;
+  private controlKbps = 0;
+  private driftMs = 0;
+  private bufferLevelMs = DEFAULT_CONFIG.playoutBufferMs;
+  private expectedNextSeq = 1;
+  private lostPackets = 0;
+  private totalReceivedPackets = 0;
+  private reconnectCount = 0;
+
+  /**
+   * Records an incoming or outgoing frame for bandwidth calculation.
+   */
+  public recordFrame(type: EventType, byteCount: number, seq?: number): void {
+    switch (type) {
+      case EventType.AUDIO_CHUNK:
+        this.audioBytes += byteCount;
+        break;
+      case EventType.STROKE_START:
+      case EventType.STROKE_POINTS:
+      case EventType.STROKE_END:
+      case EventType.CLEAR:
+        this.inkBytes += byteCount;
+        break;
+      case EventType.SLIDE_CHANGE:
+        this.slidesBytes += byteCount;
+        break;
+      case EventType.POINTER:
+      case EventType.HEARTBEAT:
+      case EventType.SNAPSHOT:
+      case EventType.JOIN:
+      default:
+        this.controlBytes += byteCount;
+        break;
+    }
+
+    if (seq !== undefined && seq > 0) {
+      this.totalReceivedPackets++;
+      if (this.expectedNextSeq > 0 && seq > this.expectedNextSeq) {
+        this.lostPackets += seq - this.expectedNextSeq;
+      }
+      this.expectedNextSeq = seq + 1;
+    }
+  }
+
+  public recordDrift(drift: number): void {
+    this.driftMs = Math.round(drift);
+  }
+
+  public recordBuffer(bufferMs: number): void {
+    this.bufferLevelMs = Math.round(bufferMs);
+  }
+
+  public incrementReconnect(): void {
+    this.reconnectCount++;
+  }
+
+  /**
+   * Recalculates rolling kbps rates (called e.g. every 500-1000ms).
+   */
+  public tick(): TelemetryMetrics {
+    const now = performance.now();
+    const elapsedSec = (now - this.lastCalculationTime) / 1000;
+
+    if (elapsedSec >= 0.5) {
+      // kbps = (bytes * 8) / (seconds * 1000)
+      this.audioKbps = (this.audioBytes * 8) / (elapsedSec * 1000);
+      this.inkKbps = (this.inkBytes * 8) / (elapsedSec * 1000);
+      this.slidesKbps = (this.slidesBytes * 8) / (elapsedSec * 1000);
+      this.controlKbps = (this.controlBytes * 8) / (elapsedSec * 1000);
+
+      // Reset interval byte buckets
+      this.audioBytes = 0;
+      this.inkBytes = 0;
+      this.slidesBytes = 0;
+      this.controlBytes = 0;
+      this.lastCalculationTime = now;
+    }
+
+    const totalKbps = this.audioKbps + this.inkKbps + this.slidesKbps + this.controlKbps;
+    const lossPercent = this.totalReceivedPackets > 0
+      ? (this.lostPackets / (this.totalReceivedPackets + this.lostPackets)) * 100
+      : 0;
+
+    return {
+      audioKbps: Number(this.audioKbps.toFixed(2)),
+      inkKbps: Number(this.inkKbps.toFixed(2)),
+      slidesKbps: Number(this.slidesKbps.toFixed(2)),
+      controlKbps: Number(this.controlKbps.toFixed(2)),
+      totalKbps: Number(totalKbps.toFixed(2)),
+      capKbps: DEFAULT_CONFIG.totalBandwidthCapBps / 1000,
+      driftMs: this.driftMs,
+      bufferLevelMs: this.bufferLevelMs,
+      packetLossPercent: Number(lossPercent.toFixed(1)),
+      reconnectCount: this.reconnectCount,
+    };
+  }
+}
