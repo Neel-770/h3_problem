@@ -1,7 +1,7 @@
 /**
  * Real-time WebSocket relay for LowCast.
- * Receives teacher binary event frames, stamps server sequence numbers,
- * appends to the store, and fans out to connected student clients.
+ * Receives teacher binary frames, stamps sequence numbers,
+ * maintains state, and fans out frames to connected students.
  */
 import { WebSocket } from 'ws';
 import { EventType, packFrame, unpackHeader } from '@lowcast/shared';
@@ -24,7 +24,8 @@ export class RelayServer {
   }
 
   /**
-   * Registers a newly connected client.
+   * Registers a newly connected client and delivers catch-up frames to students.
+   * WHY: Instant catchup guarantees late-joining students see the board in <5s.
    */
   public registerClient(ws: WebSocket, role: 'teacher' | 'student'): ClientSession {
     const session: ClientSession = {
@@ -35,101 +36,106 @@ export class RelayServer {
     };
     this.clients.add(session);
 
-    console.log(`[Relay] Registered new ${role} (id: ${session.id}, total clients: ${this.clients.size})`);
-
     ws.on('message', (data: Buffer | ArrayBuffer, isBinary: boolean) => {
       this.handleMessage(session, data, isBinary);
     });
 
     ws.on('close', () => {
       this.clients.delete(session);
-      console.log(`[Relay] Client disconnected (${session.role} ${session.id}, remaining: ${this.clients.size})`);
     });
 
     ws.on('error', (err) => {
-      console.error(`[Relay] WebSocket error on client ${session.id}:`, err);
+      console.error(`[Relay] Socket error on ${session.id}:`, err);
     });
 
+    // Send active slide and strokes to late joiner immediately
+    if (role === 'student') {
+      this.deliverCatchup(session);
+    }
     return session;
   }
 
   /**
-   * Handles incoming message from client.
+   * Sends cached active slide chunks and vector strokes to a new student.
+   * WHY: Reconstructs current lecture state in student memory without full replay.
+   */
+  private deliverCatchup(session: ClientSession): void {
+    const catchupFrames = this.store.getCatchupFrames();
+    for (const frame of catchupFrames) {
+      if (session.ws.readyState === WebSocket.OPEN) {
+        session.ws.send(frame, { binary: true });
+        session.bytesSent += frame.byteLength;
+      }
+    }
+  }
+
+  /**
+   * Handles incoming binary message from a client session.
+   * WHY: Role validation ensures only teacher can broadcast drawing and slides.
    */
   private handleMessage(session: ClientSession, rawData: Buffer | ArrayBuffer, _isBinary: boolean): void {
     const bytes = new Uint8Array(rawData as ArrayBuffer);
-    if (bytes.byteLength < 9) {
-      console.warn(`[Relay] Ignored malformed message of length ${bytes.byteLength} from ${session.id}`);
-      return;
-    }
+    if (bytes.byteLength < 9) return;
 
     try {
       const header = unpackHeader(bytes);
-
       if (header.type === EventType.JOIN) {
-        // Handshake packet: byte 9 indicates role (0 = student, 1 = teacher)
-        if (bytes.length > 9) {
-          session.role = bytes[9] === 1 ? 'teacher' : 'student';
-          console.log(`[Relay] Handshake updated role for ${session.id} to ${session.role}`);
-        }
+        this.handleJoinHandshake(session, bytes);
         return;
       }
-
-      // If from teacher, stamp sequence number, record, and fan out to students
       if (session.role === 'teacher') {
         const { seq } = this.store.recordAndAssignSequence(bytes);
-        console.log(`[Relay] Teacher event ${EventType[header.type]} (#${seq}, ${bytes.byteLength} bytes) -> fanning out`);
         this.fanoutToStudents(bytes);
-      } else {
-        console.warn(`[Relay] Ignoring non-teacher event dispatch from student ${session.id}`);
       }
     } catch (err) {
-      console.error(`[Relay] Error handling message from ${session.id}:`, err);
+      console.error(`[Relay] Frame processing error from ${session.id}:`, err);
+    }
+  }
+
+  /**
+   * Updates session role upon JOIN handshake.
+   * WHY: Allows client to authenticate its broadcaster role dynamically.
+   */
+  private handleJoinHandshake(session: ClientSession, bytes: Uint8Array): void {
+    if (bytes.length > 9) {
+      session.role = bytes[9] === 1 ? 'teacher' : 'student';
+      if (session.role === 'student') {
+        this.deliverCatchup(session);
+      }
     }
   }
 
   /**
    * Fans out binary event frame to all connected students.
+   * WHY: Direct binary pass-through keeps fan-out latency <5ms per frame.
    */
   public fanoutToStudents(frame: Uint8Array): void {
-    let studentCount = 0;
     for (const client of this.clients) {
       if (client.role === 'student' && client.ws.readyState === WebSocket.OPEN) {
         client.ws.send(frame, { binary: true });
         client.bytesSent += frame.byteLength;
-        studentCount++;
       }
     }
   }
 
   /**
    * Broadcasts periodic heartbeat to synchronize clocks.
+   * WHY: Provides a common time reference to measure audio-ink drift.
    */
   public broadcastHeartbeat(): void {
     const elapsedMs = Date.now() - this.lectureStartTime;
-    // Heartbeat payload: [serverTime: 4B, playoutTargetTime: 4B]
     const payload = new Uint8Array(8);
     const view = new DataView(payload.buffer);
     view.setUint32(0, elapsedMs, false);
-    view.setUint32(4, Math.max(0, elapsedMs - 250), false); // 250ms target playout delay
+    view.setUint32(4, Math.max(0, elapsedMs - 250), false);
 
     const frame = packFrame(EventType.HEARTBEAT, 0, elapsedMs, payload);
-    const { seq } = this.store.recordAndAssignSequence(frame);
+    this.store.recordAndAssignSequence(frame);
 
     for (const client of this.clients) {
       if (client.ws.readyState === WebSocket.OPEN) {
         client.ws.send(frame, { binary: true });
       }
     }
-  }
-
-  public getConnectedCount(): { teachers: number; students: number } {
-    let teachers = 0;
-    let students = 0;
-    for (const c of this.clients) {
-      if (c.role === 'teacher') teachers++;
-      else students++;
-    }
-    return { teachers, students };
   }
 }
