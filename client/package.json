@@ -8,7 +8,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@lowcast/shared": "*"
+    "@lowcast/shared": "*",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "typescript": "^5.7.2",
