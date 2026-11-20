@@ -1,0 +1,21 @@
+{
+  "name": "lowcast",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "LowCast: Live lecture system under a hard 64 kbps total bandwidth cap",
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev": "node tools/dev.js",
+    "dev:server": "npm run dev --workspace=server",
+    "dev:client": "npm run dev --workspace=client",
+    "build": "npm run build --workspaces"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
