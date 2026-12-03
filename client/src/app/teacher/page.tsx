@@ -330,12 +330,14 @@ export default function TeacherPage() {
           transmittedQualitiesRef.current.add(
             `${slide.index}-${SlideQuality.PREVIEW}`,
           );
+          await new Promise((r) => setTimeout(r, 0));
           continue;
         }
         const dataBytes =
           quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
         if (!dataBytes || dataBytes.byteLength === 0) {
           transmittedQualitiesRef.current.add(`${slide.index}-${quality}`);
+          await new Promise((r) => setTimeout(r, 0));
           continue;
         }
 
@@ -355,6 +357,7 @@ export default function TeacherPage() {
 
         const startSlideIndex = currentSlideIndexRef.current;
         let allDispatched = true;
+        let sendFailed = false;
         for (const chunk of chunks) {
           if (
             currentSlideIndexRef.current !== startSlideIndex ||
@@ -375,6 +378,7 @@ export default function TeacherPage() {
           );
           if (!sent) {
             allDispatched = false;
+            sendFailed = true;
             break;
           }
           telemetryRef.current.recordFrame(
@@ -410,9 +414,12 @@ export default function TeacherPage() {
 
         if (allDispatched && deckGenerationRef.current === myGen) {
           transmittedQualitiesRef.current.add(`${slide.index}-${quality}`);
-        } else if (!clientRef.current) {
-          break;
-        } else if (deckGenerationRef.current !== myGen) {
+        } else if (
+          sendFailed ||
+          !clientRef.current ||
+          deckGenerationRef.current !== myGen
+        ) {
+          pendingTrickleRef.current = false;
           break;
         }
       }

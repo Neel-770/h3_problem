@@ -211,6 +211,8 @@ export async function processPdfFile(
     stageCtx.drawImage(pageCanvas, dx, dy);
 
     pages.push(await processCanvasToSlide(stageCanvas, startIndex + i - 1));
+    // Yield to browser event loop between PDF pages so UI stays responsive
+    await new Promise((r) => setTimeout(r, 0));
   }
   return pages;
 }

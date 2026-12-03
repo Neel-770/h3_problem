@@ -267,10 +267,10 @@ export class GeminiRoomAssistant {
         });
       }
 
-      const rawText = await this.callGemini(parts, true);
-      if (!rawText) return;
+      const result = await this.callGemini(parts, true);
+      if (!result.text) return;
 
-      const cleanedJson = rawText
+      const cleanedJson = result.text
         .trim()
         .replace(/^```(?:json)?\s*/i, "")
         .replace(/\s*```$/, "");
@@ -337,17 +337,17 @@ export class GeminiRoomAssistant {
     const { slideIndex, totalSlides } = store.getSlideSummary();
     const transcriptContext = room.recentTranscripts.slice(-10).join(" ");
 
-    const parts: Array<Record<string, unknown>> = [
-      {
-        text:
-          `You are LowCast AI, a concise classroom assistant. Active slide: ${slideIndex + 1}/${totalSlides}.\n` +
-          (transcriptContext
-            ? `Recent teacher speech: "${transcriptContext}"\n`
-            : "") +
-          `Student question: "${question}"\nAnswer clearly in 2-3 short sentences.`,
-      },
-    ];
+    const textPrompt =
+      `You are LowCast AI, a helpful and concise classroom assistant. Active slide: ${slideIndex + 1}/${totalSlides}.\n` +
+      (transcriptContext
+        ? `Recent teacher speech: "${transcriptContext}"\n`
+        : "") +
+      (!slideWebP && !transcriptContext
+        ? "Note: No slide image or speech transcript is loaded yet, so answer the student's question directly from general knowledge unless they ask specifically about slide contents.\n"
+        : "") +
+      `Student question: "${question}"\nAnswer clearly in 2-4 short sentences.`;
 
+    const parts: Array<Record<string, unknown>> = [{ text: textPrompt }];
     if (slideWebP) {
       parts.push({
         inlineData: {
@@ -357,20 +357,27 @@ export class GeminiRoomAssistant {
       });
     }
 
-    const answer = await this.callGemini(parts, false);
-    return answer || "Sorry, I could not generate an answer right now.";
+    let result = await this.callGemini(parts, false);
+
+    // Fallback to text-only if the selected Gemini model rejects inline WebP (HTTP 400)
+    if (!result.text && slideWebP && result.status === 400) {
+      result = await this.callGemini([{ text: textPrompt }], false);
+    }
+
+    if (result.text) return result.text;
+    return result.error || "Sorry, I could not generate an answer right now.";
   }
 
   private async callGemini(
     parts: Array<Record<string, unknown>>,
     jsonMode: boolean,
-  ): Promise<string | null> {
+  ): Promise<{ text: string | null; status?: number; error?: string }> {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
     const generationConfig: Record<string, unknown> = {
       temperature: 0.2,
-      maxOutputTokens: 512,
+      maxOutputTokens: 1024,
       ...(jsonMode ? { responseMimeType: "application/json" } : {}),
-      ...(GEMINI_MODEL.startsWith("gemini-2.5")
+      ...(GEMINI_MODEL.includes("2.5-flash")
         ? { thinkingConfig: { thinkingBudget: 0 } }
         : {}),
     };
@@ -379,20 +386,63 @@ export class GeminiRoomAssistant {
       generationConfig,
     };
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15_000),
+      });
 
-    if (!res.ok) {
-      console.warn(`[Gemini] HTTP ${res.status}: ${await res.text()}`);
-      return null;
+      if (!res.ok) {
+        const errBody = await res.text();
+        console.warn(`[Gemini] HTTP ${res.status}: ${errBody}`);
+        let apiMsg = `HTTP ${res.status}`;
+        try {
+          const parsedErr = JSON.parse(errBody) as {
+            error?: { message?: string };
+          };
+          if (parsedErr.error?.message) {
+            apiMsg = `HTTP ${res.status}: ${parsedErr.error.message}`;
+          }
+        } catch {
+          // Keep status code only
+        }
+        return { text: null, status: res.status, error: `AI error (${apiMsg})` };
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{
+          finishReason?: string;
+          content?: {
+            parts?: Array<{ text?: string; thought?: boolean }>;
+          };
+        }>;
+      };
+      const candidate = data.candidates?.[0];
+      const outParts = candidate?.content?.parts || [];
+      const textParts = outParts
+        .filter((p) => typeof p.text === "string" && !p.thought)
+        .map((p) => p.text!.trim())
+        .filter(Boolean);
+      const fallbackParts = outParts
+        .filter((p) => typeof p.text === "string")
+        .map((p) => p.text!.trim())
+        .filter(Boolean);
+
+      const text = (textParts.length > 0 ? textParts : fallbackParts).join("\n");
+      if (!text) {
+        const reason = candidate?.finishReason || "EMPTY";
+        return {
+          text: null,
+          error: `AI returned no text (reason: ${reason}).`,
+        };
+      }
+      return { text };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[Gemini] Request error:", msg);
+      return { text: null, error: `AI request failed: ${msg}` };
     }
-
-    const data = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    return data.candidates?.[0]?.content?.parts?.[0]?.text ?? null;
   }
 }
