@@ -113,7 +113,7 @@ const server = http.createServer((req, res) => {
   );
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, perMessageDeflate: false });
 
 wss.on("connection", (ws, req) => {
   const url = new URL(

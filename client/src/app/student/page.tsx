@@ -39,8 +39,8 @@ import {
 import { getCurrentSession, refreshAuthSession, signOut } from "@/auth";
 
 interface CachedSlide {
-  preview?: HTMLImageElement;
-  full?: HTMLImageElement;
+  preview?: CanvasImageSource;
+  full?: CanvasImageSource;
 }
 
 interface QueuedVisualEvent {
@@ -117,7 +117,7 @@ export default function StudentPage() {
     );
   }, []);
 
-  const renderImageToSlideCanvas = useCallback((img: HTMLImageElement) => {
+  const renderImageToSlideCanvas = useCallback((img: CanvasImageSource) => {
     const canvas = slideCanvasRef.current;
     const ctx = canvas?.getContext("2d");
     if (!canvas || !ctx) return;
@@ -312,10 +312,7 @@ export default function StudentPage() {
       }
 
       const blob = new Blob([merged], { type: "image/webp" });
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(url);
+      const applyDecodedImage = (img: CanvasImageSource) => {
         if (!slideImageCacheRef.current.has(data.slideIndex)) {
           slideImageCacheRef.current.set(data.slideIndex, {});
         }
@@ -342,8 +339,23 @@ export default function StudentPage() {
           );
         }
       };
-      img.onerror = () => URL.revokeObjectURL(url);
-      img.src = url;
+
+      if (typeof createImageBitmap === "function") {
+        void createImageBitmap(blob)
+          .then(applyDecodedImage)
+          .catch(() => {
+            // Fallback to Image element
+          });
+      } else {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          applyDecodedImage(img);
+        };
+        img.onerror = () => URL.revokeObjectURL(url);
+        img.src = url;
+      }
     },
     [logStudentEvent, renderImageToSlideCanvas, renderSlidePlaceholder],
   );

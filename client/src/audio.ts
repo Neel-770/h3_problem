@@ -78,6 +78,14 @@ class LowCastPlayoutProcessor extends AudioWorkletProcessor {
           this.writePtr = (this.writePtr + 1) % this.capacity;
         }
         this.available += samples.length;
+        // Trim excess drift if clock skew pushes buffer > 2x target (500ms)
+        const maxHealthySamples = Math.min(this.capacity, this.targetBufferSamples * 2);
+        if (!this.isBuffering && this.available > maxHealthySamples) {
+          const trimTo = this.targetBufferSamples + 1920;
+          const drop = this.available - trimTo;
+          this.readPtr = (this.readPtr + drop) % this.capacity;
+          this.available = trimTo;
+        }
         if (this.isBuffering && this.available >= this.targetBufferSamples) {
           this.isBuffering = false;
         }

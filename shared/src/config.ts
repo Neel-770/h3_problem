@@ -49,7 +49,7 @@ export const DEFAULT_CONFIG: SystemConfig = {
   totalBandwidthCapBps: 64_000, // 64 kbps total budget
   audioBitrateBps: 24_000, // 24 kbps audio (Voice Opus)
   audioChunkDurationMs: 40, // 40ms native Opus frames (25 packets/sec)
-  inkBatchIntervalMs: 100, // 100ms ink batching (10 packets/sec)
+  inkBatchIntervalMs: 50, // 50ms ink batching (20 packets/sec) for low-latency drawing
   rdpTolerance: 1.0, // 1.0 px normalized tolerance
   playoutBufferMs: 250, // 250ms target playout buffer
   coordinateSpace: 65535, // 16-bit unsigned integer grid (0..65535)

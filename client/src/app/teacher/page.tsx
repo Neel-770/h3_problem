@@ -146,6 +146,7 @@ export default function TeacherPage() {
   const slideStrokesRef = useRef<Map<number, ActiveStroke[]>>(new Map());
   const transmittedQualitiesRef = useRef<Set<string>>(new Set());
   const isTrickleLoopRunningRef = useRef(false);
+  const trickleWakeRef = useRef<(() => void) | null>(null);
   const roomCodeRef = useRef("room-101");
   const logIdRef = useRef(1);
 
@@ -243,12 +244,24 @@ export default function TeacherPage() {
     };
 
     try {
+      const interruptibleSleep = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            trickleWakeRef.current = null;
+            resolve();
+          }, ms);
+          trickleWakeRef.current = () => {
+            window.clearTimeout(timer);
+            trickleWakeRef.current = null;
+            resolve();
+          };
+        });
+
       const chunkSize = 1024;
       while (slidesRef.current.length > 0 && clientRef.current) {
         const task = getNextTask();
         if (!task) {
-          await new Promise((r) => setTimeout(r, 250));
-          continue;
+          break;
         }
 
         const { slide, quality } = task;
@@ -308,7 +321,7 @@ export default function TeacherPage() {
           const chunkDelayMs = Math.round(
             (chunkSize * 8 * 1000) / effectiveTrickleBps,
           );
-          await new Promise((r) => setTimeout(r, chunkDelayMs));
+          await interruptibleSleep(chunkDelayMs);
         }
 
         if (allDispatched) {
@@ -325,6 +338,7 @@ export default function TeacherPage() {
       const slides = slidesRef.current;
       if (index < 0 || index >= slides.length) return;
       currentSlideIndexRef.current = index;
+      trickleWakeRef.current?.();
 
       const slide = slides[index];
       renderSlideToBackground(slide.localWebP ?? slide.fullWebP, index);
