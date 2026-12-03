@@ -8,19 +8,30 @@ import {
   SlideQuality,
   ToolType,
   NormalizedPoint,
+  ActiveConfig,
   DEFAULT_CONFIG,
+  LOW_BANDWIDTH_32K_CONFIG,
+  updateActiveConfig,
   encodeStrokeStart,
   encodeDeltaPoints,
   encodeStrokeEnd,
   encodeClear,
   encodeSlideChange,
   encodeSlideData,
-} from '@lowcast/shared';
-import { NetworkClient } from './network.js';
-import { TelemetryTracker } from './telemetry.js';
-import { SlidePage, processImageFile, processPdfFile, chunkSlideData } from './slides.js';
-import { saveSession, loadSession, clearSession } from './storage.js';
-import { getCurrentSession, signOut } from './auth.js';
+  encodeAudioChunk,
+} from "@lowcast/shared";
+import { NetworkClient } from "./network.js";
+import { TelemetryTracker } from "./telemetry.js";
+import {
+  SlidePage,
+  processImageFile,
+  processPdfFile,
+  chunkSlideData,
+} from "./slides.js";
+import { saveSession, loadSession, clearSession } from "./storage.js";
+import { getCurrentSession, refreshAuthSession, signOut } from "./auth.js";
+import { uploadSlideBackup } from "./supabase.js";
+import { AudioCapturer } from "./audio.js";
 import {
   normalizePoint,
   formatStrokeColor,
@@ -28,49 +39,104 @@ import {
   renderFullStroke,
   processRawPoints,
   ActiveStroke,
-} from './ink.js';
+} from "./ink.js";
 
 // DOM elements
-const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
-const userBadge = document.getElementById('user-badge') as HTMLSpanElement | null;
-const roomBadge = document.getElementById('room-badge') as HTMLSpanElement | null;
-const btnSignOut = document.getElementById('btn-sign-out') as HTMLButtonElement | null;
-const statInkKbps = document.getElementById('stat-ink-kbps') as HTMLSpanElement;
-const statSlideKbps = document.getElementById('stat-slide-kbps') as HTMLSpanElement;
-const statTotalKbps = document.getElementById('stat-total-kbps') as HTMLSpanElement;
-const slideInfo = document.getElementById('slide-info') as HTMLSpanElement;
-const slideCounterBadge = document.getElementById('slide-counter-badge') as HTMLSpanElement;
-const dispatchLog = document.getElementById('dispatch-log') as HTMLDivElement;
-const fileSlides = document.getElementById('file-slides') as HTMLInputElement;
-const btnPrevSlide = document.getElementById('btn-prev-slide') as HTMLButtonElement;
-const btnNextSlide = document.getElementById('btn-next-slide') as HTMLButtonElement;
-const btnResetSlides = document.getElementById('btn-reset-slides') as HTMLButtonElement;
-const btnClearCanvas = document.getElementById('btn-clear-canvas') as HTMLButtonElement;
-const selectWidth = document.getElementById('select-width') as HTMLSelectElement;
-const slideCanvas = document.getElementById('slide-canvas') as HTMLCanvasElement;
-const inkCanvas = document.getElementById('ink-canvas') as HTMLCanvasElement;
+const statusBadge = document.getElementById("conn-status") as HTMLSpanElement;
+const userBadge = document.getElementById(
+  "user-badge",
+) as HTMLSpanElement | null;
+const roomBadge = document.getElementById(
+  "room-badge",
+) as HTMLSpanElement | null;
+const btnSignOut = document.getElementById(
+  "btn-sign-out",
+) as HTMLButtonElement | null;
+const statAudioKbps = document.getElementById(
+  "stat-audio-kbps",
+) as HTMLSpanElement;
+const statInkKbps = document.getElementById("stat-ink-kbps") as HTMLSpanElement;
+const statSlideKbps = document.getElementById(
+  "stat-slide-kbps",
+) as HTMLSpanElement;
+const statTotalKbps = document.getElementById(
+  "stat-total-kbps",
+) as HTMLSpanElement;
+const statCapLabel = document.getElementById(
+  "stat-cap-label",
+) as HTMLSpanElement;
+const slideInfo = document.getElementById("slide-info") as HTMLSpanElement;
+const slideCounterBadge = document.getElementById(
+  "slide-counter-badge",
+) as HTMLSpanElement;
+const dispatchLog = document.getElementById("dispatch-log") as HTMLDivElement;
+const fileSlides = document.getElementById("file-slides") as HTMLInputElement;
+const btnPrevSlide = document.getElementById(
+  "btn-prev-slide",
+) as HTMLButtonElement;
+const btnNextSlide = document.getElementById(
+  "btn-next-slide",
+) as HTMLButtonElement;
+const btnResetSlides = document.getElementById(
+  "btn-reset-slides",
+) as HTMLButtonElement;
+const btnMicToggle = document.getElementById(
+  "btn-mic-toggle",
+) as HTMLButtonElement;
+const selectBandwidthMode = document.getElementById(
+  "select-bandwidth-mode",
+) as HTMLSelectElement;
+const btnClearCanvas = document.getElementById(
+  "btn-clear-canvas",
+) as HTMLButtonElement;
+const selectWidth = document.getElementById(
+  "select-width",
+) as HTMLSelectElement;
+const slideCanvas = document.getElementById(
+  "slide-canvas",
+) as HTMLCanvasElement;
+const inkCanvas = document.getElementById("ink-canvas") as HTMLCanvasElement;
 
-const slideCtx = slideCanvas.getContext('2d')!;
-const inkCtx = inkCanvas.getContext('2d')!;
+const slideCtx = slideCanvas.getContext("2d")!;
+const inkCtx = inkCanvas.getContext("2d")!;
 
 // Session & User Setup
 const session = getCurrentSession();
+const activeRoomCode = session?.user?.roomCode || "room-101";
 if (session && session.user) {
   if (userBadge) userBadge.textContent = `👨‍🏫 ${session.user.name}`;
-  if (roomBadge) roomBadge.textContent = `Room: ${session.user.roomCode || 'room-101'}`;
+  if (roomBadge) roomBadge.textContent = `Room: ${activeRoomCode}`;
 }
 
 if (btnSignOut) {
-  btnSignOut.addEventListener('click', () => {
-    signOut();
-    window.location.href = '/';
+  btnSignOut.addEventListener("click", async () => {
+    await signOut();
+    window.location.href = "/";
   });
 }
 
 // State variables
-const client = new NetworkClient('teacher');
+const client = new NetworkClient("teacher", {
+  roomCode: activeRoomCode,
+  token: session?.accessToken,
+});
 const telemetry = new TelemetryTracker();
 const lectureStartTime = performance.now();
+
+const audioCapturer = new AudioCapturer(
+  ActiveConfig.audioBitrateBps,
+  ActiveConfig.audioChunkDurationMs,
+  (opusBytes, durationMs) => {
+    const now = Math.round(performance.now() - lectureStartTime);
+    const payload = encodeAudioChunk({
+      codecId: 0,
+      durationMs,
+      data: opusBytes,
+    });
+    client.send(EventType.AUDIO_CHUNK, now, payload);
+    telemetry.recordFrame(EventType.AUDIO_CHUNK, 9 + payload.length);
+  },
+);
 
 let slides: SlidePage[] = [];
 let currentSlideIndex = 0;
@@ -94,11 +160,11 @@ let inkBatchTimer: number | null = null;
  */
 function handleConnectionStatus(connected: boolean): void {
   if (connected) {
-    statusBadge.textContent = 'Connected (Teacher)';
-    statusBadge.className = 'badge badge-connected';
+    statusBadge.textContent = "Connected (Teacher)";
+    statusBadge.className = "badge badge-connected";
   } else {
-    statusBadge.textContent = 'Disconnected';
-    statusBadge.className = 'badge badge-disconnected';
+    statusBadge.textContent = "Disconnected";
+    statusBadge.className = "badge badge-disconnected";
   }
 }
 
@@ -107,8 +173,8 @@ function handleConnectionStatus(connected: boolean): void {
  * WHY: Provides visible verification of binary frames leaving the browser.
  */
 function logActivity(type: string, detail: string): void {
-  const entry = document.createElement('div');
-  entry.className = 'log-entry';
+  const entry = document.createElement("div");
+  entry.className = "log-entry";
   const time = new Date().toLocaleTimeString();
   entry.innerHTML = `<span class="log-time">[${time}]</span> <span class="log-type">${type}</span> <span class="log-info">${detail}</span>`;
   dispatchLog.prepend(entry);
@@ -128,7 +194,12 @@ function onPointerDown(e: PointerEvent): void {
 
   activeStroke = {
     id: strokeId,
-    color: formatStrokeColor(currentColorRGB.r, currentColorRGB.g, currentColorRGB.b, currentTool),
+    color: formatStrokeColor(
+      currentColorRGB.r,
+      currentColorRGB.g,
+      currentColorRGB.b,
+      currentTool,
+    ),
     width: currentWidth,
     tool: currentTool,
     points: [pt],
@@ -183,12 +254,19 @@ function onPointerMove(e: PointerEvent): void {
 function flushInkBatch(): void {
   if (!activeStroke || rawPointBuffer.length <= 1 || !lastSentPoint) return;
 
-  const simplified = processRawPoints(rawPointBuffer, DEFAULT_CONFIG.rdpTolerance);
+  const simplified = processRawPoints(
+    rawPointBuffer,
+    ActiveConfig.rdpTolerance,
+  );
   // Remove reference point if already sent
   const pointsToSend = simplified.slice(1);
   if (pointsToSend.length === 0) return;
 
-  const payload = encodeDeltaPoints(activeStroke.id, lastSentPoint, pointsToSend);
+  const payload = encodeDeltaPoints(
+    activeStroke.id,
+    lastSentPoint,
+    pointsToSend,
+  );
   const now = Math.round(performance.now() - lectureStartTime);
 
   client.send(EventType.STROKE_POINTS, now, payload);
@@ -199,12 +277,15 @@ function flushInkBatch(): void {
 }
 
 /**
- * Starts 100ms batch interval timer for active drawing.
- * WHY: Batching limits network packet frequency to 10Hz, preventing packet flooding.
+ * Starts batch interval timer for active drawing.
+ * WHY: Batching limits network packet frequency to <=10Hz, preventing packet flooding.
  */
 function startInkBatcher(): void {
   if (inkBatchTimer) return;
-  inkBatchTimer = window.setInterval(flushInkBatch, DEFAULT_CONFIG.inkBatchIntervalMs);
+  inkBatchTimer = window.setInterval(
+    flushInkBatch,
+    ActiveConfig.inkBatchIntervalMs,
+  );
 }
 
 /**
@@ -222,12 +303,19 @@ function onPointerUp(e: PointerEvent): void {
   }
 
   const pt = normalizePoint(inkCanvas, e.clientX, e.clientY);
-  const payload = encodeStrokeEnd({ strokeId: activeStroke.id, endX: pt.x, endY: pt.y });
+  const payload = encodeStrokeEnd({
+    strokeId: activeStroke.id,
+    endX: pt.x,
+    endY: pt.y,
+  });
   const now = Math.round(performance.now() - lectureStartTime);
 
   client.send(EventType.STROKE_END, now, payload);
   telemetry.recordFrame(EventType.STROKE_END, 9 + payload.length);
-  logActivity('STROKE', `Dispatched Stroke #${activeStroke.id} (${activeStroke.points.length} pts)`);
+  logActivity(
+    "STROKE",
+    `Dispatched Stroke #${activeStroke.id} (${activeStroke.points.length} pts)`,
+  );
 
   activeStroke = null;
   lastSentPoint = null;
@@ -246,7 +334,7 @@ function clearWhiteboard(): void {
 
   client.send(EventType.CLEAR, now, payload);
   telemetry.recordFrame(EventType.CLEAR, 9 + payload.length);
-  logActivity('CLEAR', `Cleared slide ${currentSlideIndex + 1} ink`);
+  logActivity("CLEAR", `Cleared slide ${currentSlideIndex + 1} ink`);
 
   saveSession({
     slides,
@@ -278,15 +366,20 @@ function debouncedSaveSession(): void {
  * WHY: Keeps slide rendering on separate layer underneath interactive pen strokes.
  * Discards stale out-of-order renders if teacher rapidly clicks next/prev.
  */
-function renderSlideToBackground(webpBytes: Uint8Array, slideIndex: number): void {
+function renderSlideToBackground(
+  webpBytes: Uint8Array,
+  slideIndex: number,
+): void {
   activeTeacherRenderIndex = slideIndex;
-  const blob = new Blob([webpBytes] as unknown as BlobPart[], { type: 'image/webp' });
+  const blob = new Blob([webpBytes] as unknown as BlobPart[], {
+    type: "image/webp",
+  });
   const url = URL.createObjectURL(blob);
   const img = new Image();
   img.onload = () => {
     URL.revokeObjectURL(url);
     if (activeTeacherRenderIndex !== slideIndex) return;
-    slideCtx.fillStyle = '#ffffff';
+    slideCtx.fillStyle = "#ffffff";
     slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
     slideCtx.drawImage(img, 0, 0, slideCanvas.width, slideCanvas.height);
   };
@@ -318,17 +411,26 @@ function sendSlideChunk(chunk: any): void {
  * P3: Adjacent Slides Full (current + 1, current - 1)
  * P4: Remaining Slides Full
  */
-function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } | null {
+function getNextSlideToTransmit(): {
+  slide: SlidePage;
+  quality: SlideQuality;
+} | null {
   if (slides.length === 0) return null;
 
   // 1. P0: Active slide preview thumbnail
   const activeSlide = slides[currentSlideIndex];
-  if (activeSlide && !transmittedQualities.has(`${activeSlide.index}-${SlideQuality.PREVIEW}`)) {
+  if (
+    activeSlide &&
+    !transmittedQualities.has(`${activeSlide.index}-${SlideQuality.PREVIEW}`)
+  ) {
     return { slide: activeSlide, quality: SlideQuality.PREVIEW };
   }
 
   // 2. P1: Active slide full quality WebP
-  if (activeSlide && !transmittedQualities.has(`${activeSlide.index}-${SlideQuality.FULL}`)) {
+  if (
+    activeSlide &&
+    !transmittedQualities.has(`${activeSlide.index}-${SlideQuality.FULL}`)
+  ) {
     return { slide: activeSlide, quality: SlideQuality.FULL };
   }
 
@@ -337,14 +439,21 @@ function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } |
     // Check next slide (+offset)
     const nextIdx = (currentSlideIndex + offset) % slides.length;
     const nextSlide = slides[nextIdx];
-    if (nextSlide && !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.PREVIEW}`)) {
+    if (
+      nextSlide &&
+      !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.PREVIEW}`)
+    ) {
       return { slide: nextSlide, quality: SlideQuality.PREVIEW };
     }
 
     // Check previous slide (-offset)
-    const prevIdx = (currentSlideIndex - offset + slides.length) % slides.length;
+    const prevIdx =
+      (currentSlideIndex - offset + slides.length) % slides.length;
     const prevSlide = slides[prevIdx];
-    if (prevSlide && !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.PREVIEW}`)) {
+    if (
+      prevSlide &&
+      !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.PREVIEW}`)
+    ) {
       return { slide: prevSlide, quality: SlideQuality.PREVIEW };
     }
   }
@@ -353,13 +462,20 @@ function getNextSlideToTransmit(): { slide: SlidePage; quality: SlideQuality } |
   for (let offset = 1; offset < slides.length; offset++) {
     const nextIdx = (currentSlideIndex + offset) % slides.length;
     const nextSlide = slides[nextIdx];
-    if (nextSlide && !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.FULL}`)) {
+    if (
+      nextSlide &&
+      !transmittedQualities.has(`${nextSlide.index}-${SlideQuality.FULL}`)
+    ) {
       return { slide: nextSlide, quality: SlideQuality.FULL };
     }
 
-    const prevIdx = (currentSlideIndex - offset + slides.length) % slides.length;
+    const prevIdx =
+      (currentSlideIndex - offset + slides.length) % slides.length;
     const prevSlide = slides[prevIdx];
-    if (prevSlide && !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.FULL}`)) {
+    if (
+      prevSlide &&
+      !transmittedQualities.has(`${prevSlide.index}-${SlideQuality.FULL}`)
+    ) {
       return { slide: prevSlide, quality: SlideQuality.FULL };
     }
   }
@@ -378,7 +494,6 @@ async function runSlideTrickleLoop(): Promise<void> {
 
   try {
     const chunkSize = 1024;
-    const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / DEFAULT_CONFIG.slideTrickleRateBps);
 
     while (slides.length > 0) {
       const task = getNextSlideToTransmit();
@@ -388,7 +503,8 @@ async function runSlideTrickleLoop(): Promise<void> {
       }
 
       const { slide, quality } = task;
-      const dataBytes = quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
+      const dataBytes =
+        quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
       if (!dataBytes || dataBytes.byteLength === 0) {
         transmittedQualities.add(`${slide.index}-${quality}`);
         continue;
@@ -411,6 +527,9 @@ async function runSlideTrickleLoop(): Promise<void> {
         }
 
         sendSlideChunk(chunk);
+        const chunkDelayMs = Math.round(
+          (chunkSize * 8 * 1000) / ActiveConfig.slideTrickleRateBps,
+        );
         await new Promise((r) => setTimeout(r, chunkDelayMs));
       }
 
@@ -419,7 +538,7 @@ async function runSlideTrickleLoop(): Promise<void> {
       }
     }
   } catch (err) {
-    console.error('[Teacher] Slide trickle loop error:', err);
+    console.error("[Teacher] Slide trickle loop error:", err);
   } finally {
     isTrickleLoopRunning = false;
   }
@@ -457,7 +576,7 @@ function activateSlide(index: number): void {
   });
   client.send(EventType.SLIDE_CHANGE, now, changePayload);
   telemetry.recordFrame(EventType.SLIDE_CHANGE, 9 + changePayload.length);
-  logActivity('SLIDE_CHANGE', `Switched to slide ${slideText}`);
+  logActivity("SLIDE_CHANGE", `Switched to slide ${slideText}`);
 
   // Save active presentation state to IndexedDB with debouncing
   debouncedSaveSession();
@@ -482,11 +601,11 @@ async function onSlideFilesSelected(e: Event): Promise<void> {
   slides = [];
   slideStrokes.clear();
   transmittedQualities.clear();
-  logActivity('SLIDE', `Processing ${files.length} presentation file(s)...`);
+  logActivity("SLIDE", `Processing ${files.length} presentation file(s)...`);
 
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
-    if (file.type === 'application/pdf') {
+    if (file.type === "application/pdf") {
       const pdfSlides = await processPdfFile(file);
       slides.push(...pdfSlides);
     } else {
@@ -495,7 +614,24 @@ async function onSlideFilesSelected(e: Event): Promise<void> {
     }
   }
 
-  logActivity('SLIDE', `Loaded ${slides.length} slide pages successfully (Background prefetch active)`);
+  logActivity(
+    "SLIDE",
+    `Loaded ${slides.length} slide pages successfully (Background prefetch active)`,
+  );
+  for (const s of slides) {
+    void uploadSlideBackup(
+      activeRoomCode,
+      s.index,
+      SlideQuality.PREVIEW,
+      s.previewWebP,
+    );
+    void uploadSlideBackup(
+      activeRoomCode,
+      s.index,
+      SlideQuality.FULL,
+      s.fullWebP,
+    );
+  }
   await saveSession({ slides, currentSlideIndex: 0, slideStrokes: [] });
   activateSlide(0);
 }
@@ -512,16 +648,20 @@ async function resetAllSlides(): Promise<void> {
   await clearSession();
 
   // Render clean whiteboard
-  slideCtx.fillStyle = '#ffffff';
+  slideCtx.fillStyle = "#ffffff";
   slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
-  slideCtx.fillStyle = '#64748b';
-  slideCtx.font = '24px sans-serif';
-  slideCtx.textAlign = 'center';
-  slideCtx.fillText('Whiteboard Mode — Use "Upload Slides" or Draw Below', slideCanvas.width / 2, slideCanvas.height / 2);
+  slideCtx.fillStyle = "#64748b";
+  slideCtx.font = "24px sans-serif";
+  slideCtx.textAlign = "center";
+  slideCtx.fillText(
+    'Whiteboard Mode — Use "Upload Slides" or Draw Below',
+    slideCanvas.width / 2,
+    slideCanvas.height / 2,
+  );
   inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
 
-  slideInfo.textContent = '1 / 1';
-  slideCounterBadge.textContent = '1 / 1';
+  slideInfo.textContent = "1 / 1";
+  slideCounterBadge.textContent = "1 / 1";
 
   const now = Math.round(performance.now() - lectureStartTime);
   const clearPayload = encodeClear({ scope: 1 });
@@ -530,10 +670,10 @@ async function resetAllSlides(): Promise<void> {
   const changePayload = encodeSlideChange({
     slideIndex: 0,
     totalSlides: 1,
-    slideId: 'whiteboard',
+    slideId: "whiteboard",
   });
   client.send(EventType.SLIDE_CHANGE, now, changePayload);
-  logActivity('RESET', 'Reset presentation to clean whiteboard');
+  logActivity("RESET", "Reset presentation to clean whiteboard");
 }
 
 /**
@@ -544,13 +684,19 @@ async function restoreSavedSession(): Promise<void> {
   const session = await loadSession();
   if (session && session.slides && session.slides.length > 0) {
     slides = session.slides;
-    currentSlideIndex = Math.min(session.currentSlideIndex || 0, slides.length - 1);
+    currentSlideIndex = Math.min(
+      session.currentSlideIndex || 0,
+      slides.length - 1,
+    );
     if (session.slideStrokes) {
       for (const [idx, strokes] of session.slideStrokes) {
         slideStrokes.set(idx, strokes);
       }
     }
-    logActivity('RESTORE', `Restored ${slides.length} slide(s) from previous session`);
+    logActivity(
+      "RESTORE",
+      `Restored ${slides.length} slide(s) from previous session`,
+    );
     activateSlide(currentSlideIndex);
   }
 }
@@ -560,64 +706,145 @@ async function restoreSavedSession(): Promise<void> {
  * WHY: Configures tool properties for vector stroke packet serialization.
  */
 function setupToolControls(): void {
-  const toolButtons = document.querySelectorAll('.tool-btn');
+  const toolButtons = document.querySelectorAll(".tool-btn");
   toolButtons.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      toolButtons.forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
+    btn.addEventListener("click", () => {
+      toolButtons.forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
 
-      const tool = btn.getAttribute('data-tool');
-      if (tool === 'eraser') {
+      const tool = btn.getAttribute("data-tool");
+      if (tool === "eraser") {
         currentTool = ToolType.ERASER;
-      } else if (tool === 'highlighter') {
+      } else if (tool === "highlighter") {
         currentTool = ToolType.HIGHLIGHTER;
         currentColorRGB = { r: 245, g: 158, b: 11 };
       } else {
         currentTool = ToolType.PEN;
-        const colorStr = btn.getAttribute('data-color') || '0,0,0';
-        const [r, g, b] = colorStr.split(',').map(Number);
+        const colorStr = btn.getAttribute("data-color") || "0,0,0";
+        const [r, g, b] = colorStr.split(",").map(Number);
         currentColorRGB = { r, g, b };
       }
     });
   });
 
-  selectWidth.addEventListener('change', () => {
+  selectWidth.addEventListener("change", () => {
     currentWidth = parseInt(selectWidth.value, 10);
   });
 }
 
+async function toggleMicrophone(): Promise<void> {
+  if (!audioCapturer.isRunning()) {
+    try {
+      await audioCapturer.start();
+      btnMicToggle.textContent = "🎤 Live Mic (Mute)";
+      btnMicToggle.style.background = "#15803d";
+      logActivity(
+        "AUDIO",
+        `Streaming ${ActiveConfig.audioBitrateBps / 1000} kbps Opus (${ActiveConfig.audioChunkDurationMs}ms frames)`,
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Microphone access denied";
+      logActivity("AUDIO_ERR", msg);
+      alert(msg);
+    }
+    return;
+  }
+
+  const nextMuted = !audioCapturer.isMuted();
+  audioCapturer.setMuted(nextMuted);
+  if (nextMuted) {
+    btnMicToggle.textContent = "🔇 Muted (Unmute)";
+    btnMicToggle.style.background = "#b45309";
+    logActivity("AUDIO", "Microphone muted");
+  } else {
+    btnMicToggle.textContent = "🎤 Live Mic (Mute)";
+    btnMicToggle.style.background = "#15803d";
+    logActivity("AUDIO", "Microphone unmuted");
+  }
+}
+
+async function applyBandwidthMode(capKbps: 64 | 32): Promise<void> {
+  updateActiveConfig(
+    capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG,
+  );
+  statCapLabel.textContent = `/ ${capKbps} kbps`;
+  audioCapturer.setProfile(
+    ActiveConfig.audioBitrateBps,
+    ActiveConfig.audioChunkDurationMs,
+  );
+
+  const apiBase =
+    process.env.NEXT_PUBLIC_API_URL ||
+    `${window.location.protocol}//${window.location.hostname || "localhost"}:${DEFAULT_CONFIG.network.wsPort}`;
+  try {
+    await fetch(`${apiBase.replace(/\/$/, "")}/config/bandwidth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ capKbps }),
+    });
+    logActivity("GOVERNOR", `Switched network cap to ${capKbps} kbps`);
+  } catch {
+    logActivity(
+      "GOVERNOR",
+      `Local profile set to ${capKbps} kbps (server update failed)`,
+    );
+  }
+}
+
 // Attach event listeners
 client.onStatus(handleConnectionStatus);
-fileSlides.addEventListener('change', onSlideFilesSelected);
-btnPrevSlide.addEventListener('click', () => activateSlide(currentSlideIndex - 1));
-btnNextSlide.addEventListener('click', () => activateSlide(currentSlideIndex + 1));
-btnResetSlides.addEventListener('click', resetAllSlides);
-btnClearCanvas.addEventListener('click', clearWhiteboard);
+fileSlides.addEventListener("change", onSlideFilesSelected);
+btnPrevSlide.addEventListener("click", () =>
+  activateSlide(currentSlideIndex - 1),
+);
+btnNextSlide.addEventListener("click", () =>
+  activateSlide(currentSlideIndex + 1),
+);
+btnResetSlides.addEventListener("click", resetAllSlides);
+btnMicToggle.addEventListener("click", () => {
+  void toggleMicrophone();
+});
+selectBandwidthMode.addEventListener("change", () => {
+  const cap = selectBandwidthMode.value === "32" ? 32 : 64;
+  void applyBandwidthMode(cap);
+});
+btnClearCanvas.addEventListener("click", clearWhiteboard);
 
-inkCanvas.addEventListener('pointerdown', onPointerDown);
-inkCanvas.addEventListener('pointermove', onPointerMove);
-inkCanvas.addEventListener('pointerup', onPointerUp);
-inkCanvas.addEventListener('pointercancel', onPointerUp);
+inkCanvas.addEventListener("pointerdown", onPointerDown);
+inkCanvas.addEventListener("pointermove", onPointerMove);
+inkCanvas.addEventListener("pointerup", onPointerUp);
+inkCanvas.addEventListener("pointercancel", onPointerUp);
 
 setupToolControls();
 
 // Initialize default blank slide
-slideCtx.fillStyle = '#ffffff';
+slideCtx.fillStyle = "#ffffff";
 slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
-slideCtx.fillStyle = '#64748b';
-slideCtx.font = '24px sans-serif';
-slideCtx.textAlign = 'center';
-slideCtx.fillText('No Slides Loaded — Use "Upload Slides" or Draw Below', slideCanvas.width / 2, slideCanvas.height / 2);
+slideCtx.fillStyle = "#64748b";
+slideCtx.font = "24px sans-serif";
+slideCtx.textAlign = "center";
+slideCtx.fillText(
+  'No Slides Loaded — Use "Upload Slides" or Draw Below',
+  slideCanvas.width / 2,
+  slideCanvas.height / 2,
+);
 
 // Telemetry tick interval (twice per second)
 setInterval(() => {
   const m = telemetry.tick();
+  statAudioKbps.textContent = `${m.audioKbps.toFixed(2)} kbps`;
   statInkKbps.textContent = `${m.inkKbps.toFixed(2)} kbps`;
   statSlideKbps.textContent = `${m.slidesKbps.toFixed(2)} kbps`;
   statTotalKbps.textContent = `${m.totalKbps.toFixed(2)} kbps`;
 }, 500);
 
-client.connect();
+void refreshAuthSession().then((fresh) => {
+  if (fresh?.accessToken) {
+    client.setToken(fresh.accessToken);
+  }
+  client.connect();
+});
 
 // Restore previously loaded presentation if teacher refreshed the page
 restoreSavedSession();

@@ -3,7 +3,7 @@
  * Tracks per-stream throughput (audio, ink, slides, control),
  * total throughput vs cap, clock drift, buffer levels, and packet loss.
  */
-import { EventType, TelemetryMetrics, DEFAULT_CONFIG } from '@lowcast/shared';
+import { EventType, TelemetryMetrics, ActiveConfig } from '@lowcast/shared';
 
 export class TelemetryTracker {
   private audioBytes = 0;
@@ -17,7 +17,7 @@ export class TelemetryTracker {
   private slidesKbps = 0;
   private controlKbps = 0;
   private driftMs = 0;
-  private bufferLevelMs = DEFAULT_CONFIG.playoutBufferMs;
+  private bufferLevelMs = ActiveConfig.playoutBufferMs;
   private expectedNextSeq = 1;
   private lostPackets = 0;
   private totalReceivedPackets = 0;
@@ -104,7 +104,7 @@ export class TelemetryTracker {
       slidesKbps: Number(this.slidesKbps.toFixed(2)),
       controlKbps: Number(this.controlKbps.toFixed(2)),
       totalKbps: Number(totalKbps.toFixed(2)),
-      capKbps: DEFAULT_CONFIG.totalBandwidthCapBps / 1000,
+      capKbps: ActiveConfig.totalBandwidthCapBps / 1000,
       driftMs: this.driftMs,
       bufferLevelMs: this.bufferLevelMs,
       packetLossPercent: Number(lossPercent.toFixed(1)),

@@ -64,6 +64,16 @@ export default function TeacherPage() {
 
       <div className="telemetry-bar">
         <div className="telemetry-item">
+          <span className="telemetry-label">Audio Bitrate:</span>
+          <span
+            id="stat-audio-kbps"
+            className="telemetry-value"
+            style={{ color: "#34d399" }}
+          >
+            0.00 kbps
+          </span>
+        </div>
+        <div className="telemetry-item">
           <span className="telemetry-label">Ink Bitrate:</span>
           <span id="stat-ink-kbps" className="telemetry-value">
             0.00 kbps
@@ -80,7 +90,10 @@ export default function TeacherPage() {
           <span id="stat-total-kbps" className="telemetry-value">
             0.00 kbps
           </span>
-          <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
+          <span
+            id="stat-cap-label"
+            style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}
+          >
             / 64 kbps
           </span>
         </div>
@@ -151,6 +164,29 @@ export default function TeacherPage() {
             >
               🔄 Reset Slides
             </button>
+            <button
+              id="btn-mic-toggle"
+              className="btn btn-secondary"
+              style={{ background: "#0f766e" }}
+              title="Start or mute 24 kbps Opus microphone stream"
+            >
+              🎤 Start Mic
+            </button>
+            <select
+              id="select-bandwidth-mode"
+              defaultValue="64"
+              style={{
+                background: "var(--bg-card)",
+                color: "white",
+                border: "1px solid var(--border-color)",
+                padding: "0.4rem",
+                borderRadius: "0.25rem",
+              }}
+              title="Switch bandwidth governor ceiling"
+            >
+              <option value="64">Cap: 64 kbps</option>
+              <option value="32">Cap: 32 kbps (Degraded)</option>
+            </select>
           </div>
 
           {/* Inking Tools: Pen Colors, Highlighter, Eraser, Clear */}

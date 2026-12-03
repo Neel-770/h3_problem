@@ -30,6 +30,10 @@ import {
   decodePointer,
   encodeHeartbeat,
   decodeHeartbeat,
+  encodeAudioChunk,
+  decodeAudioChunk,
+  encodeJoin,
+  decodeJoin,
   simplifyRDP,
   perpendicularDistance,
 } from '../src/index.js';
@@ -142,6 +146,20 @@ describe('Telemetry & Sync Codecs', () => {
 
     const hb = { serverTime: 50000, playoutTargetTime: 49750 };
     assert.deepStrictEqual(decodeHeartbeat(encodeHeartbeat(hb.serverTime, hb.playoutTargetTime)), hb);
+  });
+
+  it('should round-trip AUDIO_CHUNK and JOIN payloads', () => {
+    const opus = new Uint8Array([0xf8, 0xff, 0xfe, 0x11, 0x22, 0x33]);
+    const audio = decodeAudioChunk(encodeAudioChunk({ codecId: 0, durationMs: 40, data: opus }));
+    assert.strictEqual(audio.codecId, 0);
+    assert.strictEqual(audio.durationMs, 40);
+    assert.deepStrictEqual(audio.data, opus);
+
+    const joinWithRoom = decodeJoin(encodeJoin({ role: 'teacher', clientVersion: 100, roomCode: 'room-101' }));
+    assert.deepStrictEqual(joinWithRoom, { role: 'teacher', clientVersion: 100, roomCode: 'room-101' });
+
+    const legacyJoin = decodeJoin(new Uint8Array([0, 0, 100]));
+    assert.deepStrictEqual(legacyJoin, { role: 'student', clientVersion: 100, roomCode: undefined });
   });
 });
 

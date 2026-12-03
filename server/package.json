@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@lowcast/shared": "*",
+    "@supabase/supabase-js": "^2.120.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {

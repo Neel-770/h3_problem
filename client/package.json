@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@lowcast/shared": "*",
+    "@supabase/supabase-js": "^2.120.0",
     "next": "^15.1.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",

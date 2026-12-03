@@ -49,6 +49,18 @@ export default function StudentPage() {
             Connecting...
           </span>
           <button
+            id="btn-audio-toggle"
+            className="btn"
+            style={{
+              padding: "0.25rem 0.65rem",
+              fontSize: "0.8rem",
+              cursor: "pointer",
+              background: "#0f766e",
+            }}
+          >
+            🔊 Enable Audio
+          </button>
+          <button
             id="btn-sign-out"
             className="btn btn-secondary"
             style={{
@@ -69,7 +81,10 @@ export default function StudentPage() {
           <span id="stat-total-kbps" className="telemetry-value">
             0.00 kbps
           </span>
-          <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
+          <span
+            id="stat-cap-label"
+            style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}
+          >
             / 64 kbps
           </span>
         </div>

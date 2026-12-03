@@ -7,6 +7,7 @@ import {
   EventType,
   EventHeader,
   SlideQuality,
+  ActiveConfig,
   decodeStrokeStart,
   decodeDeltaPoints,
   decodeStrokeEnd,
@@ -15,17 +16,20 @@ import {
   decodePointer,
   decodeHeartbeat,
   decodeClear,
+  decodeAudioChunk,
 } from '@lowcast/shared';
 import { NetworkClient } from './network.js';
 import { TelemetryTracker } from './telemetry.js';
 import { formatStrokeColor, drawSegment, renderFullStroke, ActiveStroke } from './ink.js';
-import { getCurrentSession, signOut } from './auth.js';
+import { getCurrentSession, refreshAuthSession, signOut } from './auth.js';
+import { AudioPlayoutEngine } from './audio.js';
 
 // DOM Elements
 const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
 const userBadge = document.getElementById('user-badge') as HTMLSpanElement | null;
 const roomBadge = document.getElementById('room-badge') as HTMLSpanElement | null;
 const btnSignOut = document.getElementById('btn-sign-out') as HTMLButtonElement | null;
+const btnAudioToggle = document.getElementById('btn-audio-toggle') as HTMLButtonElement | null;
 const studentEventLog = document.getElementById('student-event-log') as HTMLDivElement;
 const btnClearLog = document.getElementById('btn-clear-log') as HTMLButtonElement;
 const slideCanvas = document.getElementById('slide-canvas') as HTMLCanvasElement;
@@ -45,20 +49,25 @@ const inkCtx = inkCanvas.getContext('2d')!;
 
 // Session & User Setup
 const session = getCurrentSession();
+const activeRoomCode = session?.user?.roomCode || 'room-101';
 if (session && session.user) {
   if (userBadge) userBadge.textContent = `🧑‍🎓 ${session.user.name}`;
-  if (roomBadge) roomBadge.textContent = `Room: ${session.user.roomCode || 'room-101'}`;
+  if (roomBadge) roomBadge.textContent = `Room: ${activeRoomCode}`;
 }
 
 if (btnSignOut) {
-  btnSignOut.addEventListener('click', () => {
-    signOut();
+  btnSignOut.addEventListener('click', async () => {
+    await signOut();
     window.location.href = '/';
   });
 }
 
 const telemetry = new TelemetryTracker();
-const client = new NetworkClient('student');
+const client = new NetworkClient('student', {
+  roomCode: activeRoomCode,
+  token: session?.accessToken,
+});
+const audioPlayer = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
 const studentStartTime = performance.now();
 
 // State
@@ -405,19 +414,17 @@ function handlePointer(payload: Uint8Array): void {
   inkCtx.restore();
 }
 
-/**
- * Main frame dispatch router.
- * WHY: Fast discriminator dispatch based on 1-byte header type field.
- */
-client.onFrame((header, payload, raw) => {
-  telemetry.recordFrame(header.type, raw.byteLength, header.seq);
+interface QueuedVisualEvent {
+  header: EventHeader;
+  payload: Uint8Array;
+}
 
+const visualPlayoutQueue: QueuedVisualEvent[] = [];
+
+function applyVisualEvent(header: EventHeader, payload: Uint8Array): void {
   switch (header.type) {
     case EventType.SLIDE_CHANGE:
       handleSlideChange(header, payload);
-      break;
-    case EventType.SLIDE_DATA:
-      handleSlideData(header, payload);
       break;
     case EventType.STROKE_START:
       handleStrokeStart(payload);
@@ -434,10 +441,94 @@ client.onFrame((header, payload, raw) => {
     case EventType.POINTER:
       handlePointer(payload);
       break;
+  }
+}
+
+/**
+ * Audio-Master-Clock Visual Playout Loop.
+ * Aligns ink/slide transitions with the 250ms audio playout clock when audio is active.
+ */
+function runVisualPlayoutLoop(): void {
+  const audioActive = audioPlayer.isAudioActive();
+  const audioClockMs = audioPlayer.getLectureClockMs();
+
+  while (visualPlayoutQueue.length > 0) {
+    const next = visualPlayoutQueue[0];
+    if (!audioActive || audioClockMs === null) {
+      visualPlayoutQueue.shift();
+      applyVisualEvent(next.header, next.payload);
+      continue;
+    }
+
+    const deltaMs = next.header.timestamp - audioClockMs;
+    // Render if event timestamp reached audio clock, OR if it's stale catch-up (>2s away)
+    if (deltaMs <= 0 || Math.abs(deltaMs) > 2000) {
+      visualPlayoutQueue.shift();
+      applyVisualEvent(next.header, next.payload);
+      if (Math.abs(deltaMs) <= 2000) {
+        telemetry.recordDrift(Math.abs(audioClockMs - next.header.timestamp));
+      }
+    } else {
+      break;
+    }
+  }
+
+  requestAnimationFrame(runVisualPlayoutLoop);
+}
+
+requestAnimationFrame(runVisualPlayoutLoop);
+
+if (btnAudioToggle) {
+  btnAudioToggle.addEventListener('click', async () => {
+    if (!audioPlayer.isEnabled()) {
+      try {
+        await audioPlayer.enable();
+        btnAudioToggle.textContent = '🔊 Audio On (Mute)';
+        btnAudioToggle.style.background = '#15803d';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to initialize audio playback';
+        alert(msg);
+      }
+      return;
+    }
+
+    const nextMuted = !audioPlayer.isMuted();
+    audioPlayer.setMuted(nextMuted);
+    btnAudioToggle.textContent = nextMuted ? '🔇 Audio Muted (Unmute)' : '🔊 Audio On (Mute)';
+    btnAudioToggle.style.background = nextMuted ? '#b45309' : '#15803d';
+  });
+}
+
+/**
+ * Main frame dispatch router.
+ * WHY: Fast discriminator dispatch based on 1-byte header type field.
+ */
+client.onFrame((header, payload, raw) => {
+  telemetry.recordFrame(header.type, raw.byteLength, header.seq);
+
+  switch (header.type) {
+    case EventType.AUDIO_CHUNK: {
+      const audio = decodeAudioChunk(payload);
+      audioPlayer.pushFrame(header.timestamp, audio.durationMs, audio.data);
+      break;
+    }
+    case EventType.SLIDE_DATA:
+      handleSlideData(header, payload);
+      break;
+    case EventType.SLIDE_CHANGE:
+    case EventType.STROKE_START:
+    case EventType.STROKE_POINTS:
+    case EventType.STROKE_END:
+    case EventType.CLEAR:
+    case EventType.POINTER:
+      visualPlayoutQueue.push({ header, payload: new Uint8Array(payload) });
+      break;
     case EventType.HEARTBEAT: {
       const { serverTime } = decodeHeartbeat(payload);
-      const studentElapsed = Math.round(performance.now() - studentStartTime);
-      telemetry.recordDrift(Math.abs(studentElapsed - serverTime));
+      if (!audioPlayer.isAudioActive()) {
+        const studentElapsed = Math.round(performance.now() - studentStartTime);
+        telemetry.recordDrift(Math.abs(studentElapsed - serverTime));
+      }
       break;
     }
   }
@@ -448,6 +539,7 @@ btnClearLog.addEventListener('click', () => { studentEventLog.innerHTML = ''; })
 
 // Periodic telemetry UI refresh (twice per second)
 setInterval(() => {
+  telemetry.recordBuffer(audioPlayer.getBufferLevelMs());
   const m = telemetry.tick();
   statTotalKbps.textContent = `${m.totalKbps.toFixed(2)} kbps`;
   statInkKbps.textContent = `${m.inkKbps.toFixed(2)} kbps`;
@@ -465,4 +557,9 @@ setInterval(() => {
 slideCtx.fillStyle = '#ffffff';
 slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
 
-client.connect();
+void refreshAuthSession().then((fresh) => {
+  if (fresh?.accessToken) {
+    client.setToken(fresh.accessToken);
+  }
+  client.connect();
+});

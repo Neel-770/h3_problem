@@ -24,6 +24,7 @@ import {
   decodeStrokeEnd,
   encodeClear,
   decodeClear,
+  encodeAudioChunk,
 } from '../shared/dist/index.js';
 
 async function wait(ms) {
@@ -113,12 +114,18 @@ async function verify() {
   const endPayload = encodeStrokeEnd({ strokeId: 1, endX: 10150, endY: 20180 });
   teacherWs.send(packFrame(EventType.STROKE_END, 0, 400, endPayload));
 
-  // 10. Teacher sends CLEAR
-  console.log('10. Teacher sending CLEAR...');
+  // 10. Teacher sends AUDIO_CHUNK (40ms Opus mock frame @ 24 kbps = 120 bytes)
+  console.log('10. Teacher sending AUDIO_CHUNK...');
+  const mockOpus = new Uint8Array(120).fill(0xab);
+  const audioPayload = encodeAudioChunk({ codecId: 0, durationMs: 40, data: mockOpus });
+  teacherWs.send(packFrame(EventType.AUDIO_CHUNK, 0, 450, audioPayload));
+
+  // 11. Teacher sends CLEAR
+  console.log('11. Teacher sending CLEAR...');
   const clearPayload = encodeClear({ scope: 0 });
   teacherWs.send(packFrame(EventType.CLEAR, 0, 500, clearPayload));
 
-  await wait(600);
+  await wait(1200);
 
   // Assertions
   const hasSlideChange = receivedEvents.some((e) => e.header.type === EventType.SLIDE_CHANGE);
@@ -126,10 +133,25 @@ async function verify() {
   const hasStrokeStart = receivedEvents.some((e) => e.header.type === EventType.STROKE_START);
   const hasStrokePoints = receivedEvents.some((e) => e.header.type === EventType.STROKE_POINTS);
   const hasStrokeEnd = receivedEvents.some((e) => e.header.type === EventType.STROKE_END);
+  const hasAudioChunk = receivedEvents.some((e) => e.header.type === EventType.AUDIO_CHUNK);
   const hasClear = receivedEvents.some((e) => e.header.type === EventType.CLEAR);
 
-  if (!hasSlideChange || !hasSlideData || !hasStrokeStart || !hasStrokePoints || !hasStrokeEnd || !hasClear) {
+  if (!hasSlideChange || !hasSlideData || !hasStrokeStart || !hasStrokePoints || !hasStrokeEnd || !hasAudioChunk || !hasClear) {
     throw new Error('Not all events were received by student!');
+  }
+
+  // Verify /stats compliance endpoint
+  const stats = await new Promise((resolve, reject) => {
+    http.get('http://localhost:4000/stats', (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve(JSON.parse(body)));
+    }).on('error', reject);
+  });
+
+  console.log(`   ✓ /stats: cap=${stats.bandwidthCapKbps} kbps, peak=${stats.peakStudentKbps} kbps, compliant=${stats.isCompliantUnderCap}`);
+  if (!stats.isCompliantUnderCap) {
+    throw new Error(`Bandwidth cap exceeded: ${stats.peakStudentKbps} > ${stats.bandwidthCapKbps}`);
   }
 
   console.log('\n✓ All events successfully received and verified in sequence!');

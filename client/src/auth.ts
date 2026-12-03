@@ -1,8 +1,8 @@
 /**
  * Authentication and Session Management for LowCast.
- * Supports Teacher and Student sign-up, login, persistent sessions,
- * and pre-configured 1-click demo accounts.
+ * Integrates Supabase Auth when configured, while keeping 1-click demo mode available.
  */
+import { supabase, isSupabaseConfigured } from './supabase.js';
 
 export type UserRole = 'teacher' | 'student';
 
@@ -16,179 +16,184 @@ export interface User {
   createdAt: number;
 }
 
-interface StoredUserAccount extends User {
-  passwordHash: string; // Simple hash/storage for client mock authentication
-}
-
 export interface AuthSession {
   user: User;
   loginTime: number;
+  accessToken?: string;
+  isDemo?: boolean;
 }
 
-const STORAGE_USERS_KEY = 'lowcast_auth_users';
 const STORAGE_SESSION_KEY = 'lowcast_auth_session';
 
-// Default demo accounts seeded on first launch
-const DEFAULT_DEMO_USERS: StoredUserAccount[] = [
-  {
+const DEMO_USERS: Record<UserRole, User> = {
+  teacher: {
     id: 'usr_teacher_demo',
     name: 'Prof. Elena Vance',
     email: 'teacher@lowcast.io',
-    passwordHash: 'teacher123',
     role: 'teacher',
     roomCode: 'room-101',
     subject: 'Distributed Systems & Signal Theory',
     createdAt: Date.now() - 86400000,
   },
-  {
+  student: {
     id: 'usr_student_demo',
     name: 'Alex Rivera',
     email: 'student@lowcast.io',
-    passwordHash: 'student123',
     role: 'student',
     roomCode: 'room-101',
     createdAt: Date.now() - 43200000,
   },
-];
+};
 
-/**
- * Initializes and retrieves the registered user accounts from localStorage.
- */
-export function getRegisteredUsers(): StoredUserAccount[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_USERS_KEY);
-    if (!raw) {
-      localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(DEFAULT_DEMO_USERS));
-      return DEFAULT_DEMO_USERS;
-    }
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(DEFAULT_DEMO_USERS));
-      return DEFAULT_DEMO_USERS;
-    }
-    return parsed;
-  } catch {
-    return DEFAULT_DEMO_USERS;
-  }
+function mapSupabaseUser(supaUser: {
+  id: string;
+  email?: string;
+  created_at?: string;
+  user_metadata?: Record<string, unknown>;
+}): User {
+  const meta = supaUser.user_metadata || {};
+  const role: UserRole = meta.role === 'teacher' ? 'teacher' : 'student';
+  return {
+    id: supaUser.id,
+    name: (typeof meta.name === 'string' && meta.name) || supaUser.email?.split('@')[0] || 'LowCast User',
+    email: supaUser.email || '',
+    role,
+    roomCode: (typeof meta.room_code === 'string' && meta.room_code) || 'room-101',
+    subject: typeof meta.subject === 'string' ? meta.subject : undefined,
+    createdAt: supaUser.created_at ? new Date(supaUser.created_at).getTime() : Date.now(),
+  };
 }
 
 /**
- * Saves the user list to localStorage.
+ * Registers a new user account via Supabase Auth.
  */
-function saveRegisteredUsers(users: StoredUserAccount[]): void {
-  try {
-    localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(users));
-  } catch (err) {
-    console.error('[Auth] Failed to save users:', err);
-  }
-}
-
-/**
- * Registers a new user account.
- */
-export function signUp(params: {
+export async function signUp(params: {
   name: string;
   email: string;
   password: string;
   role: UserRole;
   roomCode?: string;
   subject?: string;
-}): { success: boolean; error?: string; user?: User } {
+}): Promise<{ success: boolean; error?: string; user?: User; needsConfirmation?: boolean }> {
   const normalizedEmail = params.email.trim().toLowerCase();
   const name = params.name.trim();
-  const roomCode = (params.roomCode || 'room-101').trim();
+  const roomCode = (params.roomCode || 'room-101').trim() || 'room-101';
 
-  if (!name) {
-    return { success: false, error: 'Please enter your full name.' };
-  }
+  if (!name) return { success: false, error: 'Please enter your full name.' };
   if (!normalizedEmail || !normalizedEmail.includes('@')) {
     return { success: false, error: 'Please enter a valid email address.' };
   }
-  if (!params.password || params.password.length < 4) {
-    return { success: false, error: 'Password must be at least 4 characters long.' };
+  if (!params.password || params.password.length < 6) {
+    return { success: false, error: 'Password must be at least 6 characters long.' };
   }
 
-  const users = getRegisteredUsers();
-  const existing = users.find((u) => u.email.toLowerCase() === normalizedEmail);
-  if (existing) {
-    return { success: false, error: 'An account with this email already exists. Please sign in.' };
+  if (!isSupabaseConfigured() || !supabase) {
+    const localUser: User = {
+      id: `usr_${Date.now()}`,
+      name,
+      email: normalizedEmail,
+      role: params.role,
+      roomCode,
+      subject: params.role === 'teacher' ? params.subject?.trim() : undefined,
+      createdAt: Date.now(),
+    };
+    setCurrentSession(localUser, undefined, true);
+    return { success: true, user: localUser };
   }
 
-  const newUser: StoredUserAccount = {
-    id: `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-    name,
+  const { data, error } = await supabase.auth.signUp({
     email: normalizedEmail,
-    passwordHash: params.password,
-    role: params.role,
-    roomCode: roomCode || 'room-101',
-    subject: params.role === 'teacher' ? (params.subject?.trim() || 'General Lecture') : undefined,
-    createdAt: Date.now(),
+    password: params.password,
+    options: {
+      data: {
+        name,
+        role: params.role,
+        room_code: roomCode,
+        subject: params.role === 'teacher' ? (params.subject?.trim() || 'General Lecture') : undefined,
+      },
+    },
+  });
+
+  if (error) {
+    return { success: false, error: error.message };
+  }
+
+  if (!data.user) {
+    return { success: false, error: 'Registration failed. Please try again.' };
+  }
+
+  const user = mapSupabaseUser(data.user);
+
+  if (data.session) {
+    setCurrentSession(user, data.session.access_token, false);
+    // Best-effort profile upsert (safe if schema.sql hasn't been run yet)
+    void supabase.from('profiles').upsert({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      room_code: user.roomCode,
+      subject: user.subject,
+    });
+    return { success: true, user };
+  }
+
+  return {
+    success: true,
+    user,
+    needsConfirmation: true,
   };
-
-  users.push(newUser);
-  saveRegisteredUsers(users);
-
-  const { passwordHash: _, ...publicUser } = newUser;
-  setCurrentSession(publicUser);
-
-  return { success: true, user: publicUser };
 }
 
 /**
- * Authenticates an existing user account.
+ * Authenticates an existing user account via Supabase Auth.
  */
-export function signIn(
+export async function signIn(
   email: string,
   password: string,
   preferredRole?: UserRole
-): { success: boolean; error?: string; user?: User } {
+): Promise<{ success: boolean; error?: string; user?: User }> {
   const normalizedEmail = email.trim().toLowerCase();
-  if (!normalizedEmail) {
-    return { success: false, error: 'Please enter your email address.' };
-  }
-  if (!password) {
-    return { success: false, error: 'Please enter your password.' };
-  }
+  if (!normalizedEmail) return { success: false, error: 'Please enter your email address.' };
+  if (!password) return { success: false, error: 'Please enter your password.' };
 
-  const users = getRegisteredUsers();
-  const account = users.find((u) => u.email.toLowerCase() === normalizedEmail);
-
-  if (!account) {
-    return {
-      success: false,
-      error: 'Account not found. Check your email or create a new account.',
-    };
+  if (!isSupabaseConfigured() || !supabase) {
+    const demo = preferredRole === 'student' ? DEMO_USERS.student : DEMO_USERS.teacher;
+    setCurrentSession({ ...demo, email: normalizedEmail }, undefined, true);
+    return { success: true, user: demo };
   }
 
-  if (account.passwordHash !== password) {
-    return { success: false, error: 'Incorrect password. Please try again.' };
+  const { data, error } = await supabase.auth.signInWithPassword({
+    email: normalizedEmail,
+    password,
+  });
+
+  if (error || !data.user || !data.session) {
+    return { success: false, error: error?.message || 'Invalid email or password.' };
   }
 
-  // If role preference is explicitly provided and differs, update role
-  if (preferredRole && account.role !== preferredRole) {
-    account.role = preferredRole;
-    saveRegisteredUsers(users);
+  // Update role metadata if user explicitly switched role card on login
+  if (preferredRole && data.user.user_metadata?.role !== preferredRole) {
+    await supabase.auth.updateUser({ data: { role: preferredRole } });
+    data.user.user_metadata = { ...data.user.user_metadata, role: preferredRole };
   }
 
-  const { passwordHash: _, ...publicUser } = account;
-  setCurrentSession(publicUser);
-
-  return { success: true, user: publicUser };
+  const user = mapSupabaseUser(data.user);
+  setCurrentSession(user, data.session.access_token, false);
+  return { success: true, user };
 }
 
 /**
- * Instant 1-click demo login for fast hackathon reviews and test sessions.
+ * Instant 1-click demo login for fast hackathon tests.
  */
 export function quickDemoLogin(role: UserRole): User {
-  const users = getRegisteredUsers();
-  const demoAccount = users.find((u) => u.role === role) || (role === 'teacher' ? DEFAULT_DEMO_USERS[0] : DEFAULT_DEMO_USERS[1]);
-  const { passwordHash: _, ...publicUser } = demoAccount;
-  setCurrentSession(publicUser);
-  return publicUser;
+  const user = { ...DEMO_USERS[role] };
+  setCurrentSession(user, undefined, true);
+  return user;
 }
 
 /**
- * Retrieves the currently active user session.
+ * Retrieves the currently active cached session synchronously.
  */
 export function getCurrentSession(): AuthSession | null {
   try {
@@ -201,13 +206,35 @@ export function getCurrentSession(): AuthSession | null {
 }
 
 /**
- * Sets the active session in localStorage.
+ * Refreshes cached session from Supabase if signed in via Supabase Auth.
  */
-export function setCurrentSession(user: User): void {
+export async function refreshAuthSession(): Promise<AuthSession | null> {
+  const cached = getCurrentSession();
+  if (!supabase || cached?.isDemo) return cached;
+
+  try {
+    const { data } = await supabase.auth.getSession();
+    if (data.session?.user) {
+      const user = mapSupabaseUser(data.session.user);
+      setCurrentSession(user, data.session.access_token, false);
+      return getCurrentSession();
+    }
+  } catch {
+    // Keep cached fallback
+  }
+  return cached;
+}
+
+/**
+ * Stores the active session in localStorage.
+ */
+export function setCurrentSession(user: User, accessToken?: string, isDemo = false): void {
   try {
     const session: AuthSession = {
       user,
       loginTime: Date.now(),
+      accessToken,
+      isDemo,
     };
     localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(session));
   } catch (err) {
@@ -218,9 +245,12 @@ export function setCurrentSession(user: User): void {
 /**
  * Clears current session on logout.
  */
-export function signOut(): void {
+export async function signOut(): Promise<void> {
   try {
     localStorage.removeItem(STORAGE_SESSION_KEY);
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
   } catch (err) {
     console.error('[Auth] Failed to sign out:', err);
   }
