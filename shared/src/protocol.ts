@@ -14,9 +14,11 @@ import {
   SlideDataPayload,
   AudioChunkPayload,
   JoinPayload,
+  CaptionPayload,
+  AiRecapPayload,
   SlideQuality,
   ToolType,
-} from './types.js';
+} from "./types.js";
 
 export const HEADER_SIZE_BYTES = 9;
 
@@ -28,14 +30,14 @@ export function packFrame(
   type: EventType,
   seq: number,
   timestamp: number,
-  payload: Uint8Array = new Uint8Array(0)
+  payload: Uint8Array = new Uint8Array(0),
 ): Uint8Array {
   const frame = new Uint8Array(HEADER_SIZE_BYTES + payload.byteLength);
   const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
 
   view.setUint8(0, type);
-  view.setUint32(1, seq, false);        // Big-endian uint32
-  view.setUint32(5, timestamp, false);  // Big-endian uint32
+  view.setUint32(1, seq, false); // Big-endian uint32
+  view.setUint32(5, timestamp, false); // Big-endian uint32
 
   if (payload.byteLength > 0) {
     frame.set(payload, HEADER_SIZE_BYTES);
@@ -101,7 +103,10 @@ export function writeVarint(value: number, out: number[]): void {
  * Reads an unsigned LEB128 varint from buffer.
  * WHY: Reconstructs coordinate differences without fixed-width byte wastage.
  */
-export function readVarint(buffer: Uint8Array, offset: number): { value: number; bytesRead: number } {
+export function readVarint(
+  buffer: Uint8Array,
+  offset: number,
+): { value: number; bytesRead: number } {
   let value = 0;
   let shift = 0;
   let bytesRead = 0;
@@ -114,9 +119,9 @@ export function readVarint(buffer: Uint8Array, offset: number): { value: number;
       return { value: value >>> 0, bytesRead };
     }
     shift += 7;
-    if (shift >= 35) throw new Error('Varint overflow');
+    if (shift >= 35) throw new Error("Varint overflow");
   }
-  throw new Error('Unexpected end of buffer while reading varint');
+  throw new Error("Unexpected end of buffer while reading varint");
 }
 
 /**
@@ -142,7 +147,7 @@ export function encodeStrokeStart(p: StrokeStartPayload): Uint8Array {
  * WHY: Initializes new stroke renderer on student canvas with matching tool attributes.
  */
 export function decodeStrokeStart(buf: Uint8Array): StrokeStartPayload {
-  if (buf.byteLength < 11) throw new Error('StrokeStart payload too short');
+  if (buf.byteLength < 11) throw new Error("StrokeStart payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     strokeId: view.getUint16(0, false),
@@ -163,7 +168,7 @@ export function decodeStrokeStart(buf: Uint8Array): StrokeStartPayload {
 export function encodeDeltaPoints(
   strokeId: number,
   lastPoint: NormalizedPoint,
-  points: NormalizedPoint[]
+  points: NormalizedPoint[],
 ): Uint8Array {
   const bytes: number[] = [];
   bytes.push((strokeId >> 8) & 0xff, strokeId & 0xff, points.length & 0xff);
@@ -188,9 +193,9 @@ export function encodeDeltaPoints(
  */
 export function decodeDeltaPoints(
   payload: Uint8Array,
-  ref: NormalizedPoint
+  ref: NormalizedPoint,
 ): { strokeId: number; points: NormalizedPoint[] } {
-  if (payload.length < 3) throw new Error('Delta points payload too short');
+  if (payload.length < 3) throw new Error("Delta points payload too short");
   const strokeId = (payload[0] << 8) | payload[1];
   const count = payload[2];
 
@@ -229,7 +234,7 @@ export function encodeStrokeEnd(p: StrokeEndPayload): Uint8Array {
  * WHY: Finalizes stroke path rendering and prevents stray line segments.
  */
 export function decodeStrokeEnd(buf: Uint8Array): StrokeEndPayload {
-  if (buf.byteLength < 6) throw new Error('StrokeEnd payload too short');
+  if (buf.byteLength < 6) throw new Error("StrokeEnd payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     strokeId: view.getUint16(0, false),
@@ -251,7 +256,7 @@ export function encodeClear(p: ClearPayload): Uint8Array {
  * WHY: Informs student whiteboard to flush vector stroke cache.
  */
 export function decodeClear(buf: Uint8Array): ClearPayload {
-  if (buf.byteLength < 1) throw new Error('Clear payload too short');
+  if (buf.byteLength < 1) throw new Error("Clear payload too short");
   return { scope: buf[0] };
 }
 
@@ -275,7 +280,7 @@ export function encodeSlideChange(p: SlideChangePayload): Uint8Array {
  * WHY: Updates presentation stage index and selects background slide asset.
  */
 export function decodeSlideChange(buf: Uint8Array): SlideChangePayload {
-  if (buf.byteLength < 5) throw new Error('SlideChange payload too short');
+  if (buf.byteLength < 5) throw new Error("SlideChange payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const slideIndex = view.getUint16(0, false);
   const totalSlides = view.getUint16(2, false);
@@ -304,7 +309,7 @@ export function encodeSlideData(p: SlideDataPayload): Uint8Array {
  * WHY: Reassembles chunked WebP images progressively in student browser.
  */
 export function decodeSlideData(buf: Uint8Array): SlideDataPayload {
-  if (buf.byteLength < 7) throw new Error('SlideData payload too short');
+  if (buf.byteLength < 7) throw new Error("SlideData payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     slideIndex: view.getUint16(0, false),
@@ -319,7 +324,11 @@ export function decodeSlideData(buf: Uint8Array): SlideDataPayload {
  * Encodes POINTER payload (5 bytes).
  * WHY: Provides laser tracking coordinates with minimal packet overhead.
  */
-export function encodePointer(visible: boolean, x: number, y: number): Uint8Array {
+export function encodePointer(
+  visible: boolean,
+  x: number,
+  y: number,
+): Uint8Array {
   const buf = new Uint8Array(5);
   const view = new DataView(buf.buffer, buf.byteOffset, 5);
   view.setUint8(0, visible ? 1 : 0);
@@ -332,8 +341,12 @@ export function encodePointer(visible: boolean, x: number, y: number): Uint8Arra
  * Decodes POINTER payload.
  * WHY: Updates laser pointer dot coordinates on student canvas.
  */
-export function decodePointer(buf: Uint8Array): { visible: boolean; x: number; y: number } {
-  if (buf.byteLength < 5) throw new Error('Pointer payload too short');
+export function decodePointer(buf: Uint8Array): {
+  visible: boolean;
+  x: number;
+  y: number;
+} {
+  if (buf.byteLength < 5) throw new Error("Pointer payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     visible: view.getUint8(0) === 1,
@@ -346,7 +359,10 @@ export function decodePointer(buf: Uint8Array): { visible: boolean; x: number; y
  * Encodes HEARTBEAT payload (8 bytes).
  * WHY: Synchronizes student clock with server without pulling bulky NTP frames.
  */
-export function encodeHeartbeat(serverTime: number, playoutTargetTime: number): Uint8Array {
+export function encodeHeartbeat(
+  serverTime: number,
+  playoutTargetTime: number,
+): Uint8Array {
   const buf = new Uint8Array(8);
   const view = new DataView(buf.buffer, buf.byteOffset, 8);
   view.setUint32(0, serverTime, false);
@@ -358,8 +374,11 @@ export function encodeHeartbeat(serverTime: number, playoutTargetTime: number): 
  * Decodes HEARTBEAT payload.
  * WHY: Calculates roundtrip latency and drift for the live telemetry HUD.
  */
-export function decodeHeartbeat(buf: Uint8Array): { serverTime: number; playoutTargetTime: number } {
-  if (buf.byteLength < 8) throw new Error('Heartbeat payload too short');
+export function decodeHeartbeat(buf: Uint8Array): {
+  serverTime: number;
+  playoutTargetTime: number;
+} {
+  if (buf.byteLength < 8) throw new Error("Heartbeat payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     serverTime: view.getUint32(0, false),
@@ -383,7 +402,7 @@ export function encodeAudioChunk(p: AudioChunkPayload): Uint8Array {
  * Decodes AUDIO_CHUNK payload.
  */
 export function decodeAudioChunk(buf: Uint8Array): AudioChunkPayload {
-  if (buf.byteLength < 3) throw new Error('AudioChunk payload too short');
+  if (buf.byteLength < 2) throw new Error("AudioChunk payload too short");
   return {
     codecId: buf[0],
     durationMs: buf[1],
@@ -392,15 +411,70 @@ export function decodeAudioChunk(buf: Uint8Array): AudioChunkPayload {
 }
 
 /**
+ * Encodes CAPTION payload: [flags:1B][langLen:1B][lang:N][text:M]
+ */
+export function encodeCaption(p: CaptionPayload): Uint8Array {
+  const enc = new TextEncoder();
+  const langBytes = enc.encode(p.lang.slice(0, 16));
+  const textBytes = enc.encode(p.text);
+  const buf = new Uint8Array(2 + langBytes.byteLength + textBytes.byteLength);
+  buf[0] = p.isFinal ? 1 : 0;
+  buf[1] = langBytes.byteLength;
+  buf.set(langBytes, 2);
+  buf.set(textBytes, 2 + langBytes.byteLength);
+  return buf;
+}
+
+/**
+ * Decodes CAPTION payload.
+ */
+export function decodeCaption(buf: Uint8Array): CaptionPayload {
+  if (buf.byteLength < 2) throw new Error("Caption payload too short");
+  const dec = new TextDecoder();
+  const isFinal = buf[0] === 1;
+  const langLen = buf[1];
+  if (buf.byteLength < 2 + langLen) throw new Error("Caption lang truncated");
+  const lang = dec.decode(buf.subarray(2, 2 + langLen));
+  const text = dec.decode(buf.subarray(2 + langLen));
+  return { isFinal, lang, text };
+}
+
+/**
+ * Encodes AI_RECAP payload: [slideIndex:2B][summary:M]
+ */
+export function encodeAiRecap(p: AiRecapPayload): Uint8Array {
+  const textBytes = new TextEncoder().encode(p.summary);
+  const buf = new Uint8Array(2 + textBytes.byteLength);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setUint16(0, p.slideIndex, false);
+  buf.set(textBytes, 2);
+  return buf;
+}
+
+/**
+ * Decodes AI_RECAP payload.
+ */
+export function decodeAiRecap(buf: Uint8Array): AiRecapPayload {
+  if (buf.byteLength < 2) throw new Error("AiRecap payload too short");
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    slideIndex: view.getUint16(0, false),
+    summary: new TextDecoder().decode(buf.subarray(2)),
+  };
+}
+
+/**
  * Encodes JOIN handshake payload.
  * Backwards-compatible with 3-byte [role, verHi, verLo] and optional roomCode.
  */
 export function encodeJoin(p: JoinPayload): Uint8Array {
-  const roomBytes = p.roomCode ? new TextEncoder().encode(p.roomCode) : new Uint8Array(0);
+  const roomBytes = p.roomCode
+    ? new TextEncoder().encode(p.roomCode)
+    : new Uint8Array(0);
   const len = roomBytes.byteLength > 0 ? 4 + roomBytes.byteLength : 3;
   const buf = new Uint8Array(len);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  view.setUint8(0, p.role === 'teacher' ? 1 : 0);
+  view.setUint8(0, p.role === "teacher" ? 1 : 0);
   view.setUint16(1, p.clientVersion, false);
   if (roomBytes.byteLength > 0) {
     view.setUint8(3, Math.min(255, roomBytes.byteLength));
@@ -413,9 +487,9 @@ export function encodeJoin(p: JoinPayload): Uint8Array {
  * Decodes JOIN handshake payload.
  */
 export function decodeJoin(buf: Uint8Array): JoinPayload {
-  if (buf.byteLength < 3) throw new Error('Join payload too short');
+  if (buf.byteLength < 3) throw new Error("Join payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const role = view.getUint8(0) === 1 ? 'teacher' : 'student';
+  const role = view.getUint8(0) === 1 ? "teacher" : "student";
   const clientVersion = view.getUint16(1, false);
   let roomCode: string | undefined;
   if (buf.byteLength >= 4) {

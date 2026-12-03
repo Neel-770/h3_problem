@@ -2,8 +2,8 @@
  * Unit tests for LowCast binary wire codecs and RDP curve simplification.
  * Uses Node.js native test runner (node:test) to avoid extra testing dependencies.
  */
-import { describe, it } from 'node:test';
-import assert from 'node:assert';
+import { describe, it } from "node:test";
+import assert from "node:assert";
 import {
   EventType,
   SlideQuality,
@@ -34,12 +34,17 @@ import {
   decodeAudioChunk,
   encodeJoin,
   decodeJoin,
+  encodeCaption,
+  decodeCaption,
+  encodeAiRecap,
+  decodeAiRecap,
+  AUDIO_CODEC_SILENT,
   simplifyRDP,
   perpendicularDistance,
-} from '../src/index.js';
+} from "../src/index.js";
 
-describe('Binary Header & Varint Codecs', () => {
-  it('should round-trip 9-byte header framing', () => {
+describe("Binary Header & Varint Codecs", () => {
+  it("should round-trip 9-byte header framing", () => {
     // WHY: Sequence ordering and microsecond sync depend on exact header round-tripping
     const payload = new Uint8Array([10, 20, 30]);
     const frame = packFrame(EventType.STROKE_START, 42, 1050, payload);
@@ -50,7 +55,7 @@ describe('Binary Header & Varint Codecs', () => {
     assert.strictEqual(header.timestamp, 1050);
   });
 
-  it('should round-trip ZigZag encoding for positive and negative numbers', () => {
+  it("should round-trip ZigZag encoding for positive and negative numbers", () => {
     // WHY: Ensures drawing deltas can move left/up (negative) without bit truncation
     const testValues = [0, -1, 1, -2, 2, -100, 100, -32768, 32767];
     for (const val of testValues) {
@@ -58,7 +63,7 @@ describe('Binary Header & Varint Codecs', () => {
     }
   });
 
-  it('should round-trip LEB128 varints across single and multi-byte boundaries', () => {
+  it("should round-trip LEB128 varints across single and multi-byte boundaries", () => {
     // WHY: Verifies small deltas use 1 byte while large jumps don't overflow
     const testValues = [0, 1, 127, 128, 255, 16383, 16384, 65535];
     for (const val of testValues) {
@@ -70,8 +75,8 @@ describe('Binary Header & Varint Codecs', () => {
   });
 });
 
-describe('Stroke Payload Codecs', () => {
-  it('should round-trip STROKE_START payload', () => {
+describe("Stroke Payload Codecs", () => {
+  it("should round-trip STROKE_START payload", () => {
     // WHY: Verifies pen color, width, and origin coordinates maintain 16-bit fidelity
     const input = {
       strokeId: 101,
@@ -87,7 +92,7 @@ describe('Stroke Payload Codecs', () => {
     assert.deepStrictEqual(decoded, input);
   });
 
-  it('should round-trip STROKE_POINTS delta compression', () => {
+  it("should round-trip STROKE_POINTS delta compression", () => {
     // WHY: Verifies batched points are reconstructed relative to the prior point accurately
     const refPoint = { x: 1000, y: 1000 };
     const points = [
@@ -102,24 +107,31 @@ describe('Stroke Payload Codecs', () => {
     assert.deepStrictEqual(decoded.points, points);
   });
 
-  it('should round-trip STROKE_END and CLEAR payloads', () => {
+  it("should round-trip STROKE_END and CLEAR payloads", () => {
     // WHY: Guarantees stroke completion and whiteboard clearing are atomic
     const endInput = { strokeId: 77, endX: 1050, endY: 1060 };
-    assert.deepStrictEqual(decodeStrokeEnd(encodeStrokeEnd(endInput)), endInput);
+    assert.deepStrictEqual(
+      decodeStrokeEnd(encodeStrokeEnd(endInput)),
+      endInput,
+    );
 
     const clearInput = { scope: 0 };
     assert.deepStrictEqual(decodeClear(encodeClear(clearInput)), clearInput);
   });
 });
 
-describe('Slide Codecs', () => {
-  it('should round-trip SLIDE_CHANGE payload', () => {
+describe("Slide Codecs", () => {
+  it("should round-trip SLIDE_CHANGE payload", () => {
     // WHY: Presentation navigation depends on matching slide index and title
-    const input = { slideIndex: 3, totalSlides: 12, slideId: 'slide-distributed-sys' };
+    const input = {
+      slideIndex: 3,
+      totalSlides: 12,
+      slideId: "slide-distributed-sys",
+    };
     assert.deepStrictEqual(decodeSlideChange(encodeSlideChange(input)), input);
   });
 
-  it('should round-trip chunked SLIDE_DATA payload', () => {
+  it("should round-trip chunked SLIDE_DATA payload", () => {
     // WHY: Slide delivery requires chunk index and raw WebP bytes to remain identical
     const chunkBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x12, 0x34]);
     const input = {
@@ -138,33 +150,74 @@ describe('Slide Codecs', () => {
   });
 });
 
-describe('Telemetry & Sync Codecs', () => {
-  it('should round-trip POINTER and HEARTBEAT payloads', () => {
+describe("Telemetry & Sync Codecs", () => {
+  it("should round-trip POINTER and HEARTBEAT payloads", () => {
     // WHY: Laser pointer and clock synchronization must not drift in coordinate space
     const pointer = { visible: true, x: 32000, y: 48000 };
-    assert.deepStrictEqual(decodePointer(encodePointer(pointer.visible, pointer.x, pointer.y)), pointer);
+    assert.deepStrictEqual(
+      decodePointer(encodePointer(pointer.visible, pointer.x, pointer.y)),
+      pointer,
+    );
 
     const hb = { serverTime: 50000, playoutTargetTime: 49750 };
-    assert.deepStrictEqual(decodeHeartbeat(encodeHeartbeat(hb.serverTime, hb.playoutTargetTime)), hb);
+    assert.deepStrictEqual(
+      decodeHeartbeat(encodeHeartbeat(hb.serverTime, hb.playoutTargetTime)),
+      hb,
+    );
   });
 
-  it('should round-trip AUDIO_CHUNK and JOIN payloads', () => {
+  it("should round-trip AUDIO_CHUNK and JOIN payloads", () => {
     const opus = new Uint8Array([0xf8, 0xff, 0xfe, 0x11, 0x22, 0x33]);
-    const audio = decodeAudioChunk(encodeAudioChunk({ codecId: 0, durationMs: 40, data: opus }));
+    const audio = decodeAudioChunk(
+      encodeAudioChunk({ codecId: 0, durationMs: 40, data: opus }),
+    );
     assert.strictEqual(audio.codecId, 0);
     assert.strictEqual(audio.durationMs, 40);
     assert.deepStrictEqual(audio.data, opus);
 
-    const joinWithRoom = decodeJoin(encodeJoin({ role: 'teacher', clientVersion: 100, roomCode: 'room-101' }));
-    assert.deepStrictEqual(joinWithRoom, { role: 'teacher', clientVersion: 100, roomCode: 'room-101' });
+    const silentAudio = decodeAudioChunk(
+      encodeAudioChunk({
+        codecId: AUDIO_CODEC_SILENT,
+        durationMs: 40,
+        data: new Uint8Array(0),
+      }),
+    );
+    assert.strictEqual(silentAudio.codecId, AUDIO_CODEC_SILENT);
+    assert.strictEqual(silentAudio.data.byteLength, 0);
+
+    const caption = {
+      isFinal: true,
+      lang: "en",
+      text: "Let us derive Bayes theorem.",
+    };
+    assert.deepStrictEqual(decodeCaption(encodeCaption(caption)), caption);
+
+    const recap = {
+      slideIndex: 2,
+      summary: "Covered gradient descent and learning rates.",
+    };
+    assert.deepStrictEqual(decodeAiRecap(encodeAiRecap(recap)), recap);
+
+    const joinWithRoom = decodeJoin(
+      encodeJoin({ role: "teacher", clientVersion: 100, roomCode: "room-101" }),
+    );
+    assert.deepStrictEqual(joinWithRoom, {
+      role: "teacher",
+      clientVersion: 100,
+      roomCode: "room-101",
+    });
 
     const legacyJoin = decodeJoin(new Uint8Array([0, 0, 100]));
-    assert.deepStrictEqual(legacyJoin, { role: 'student', clientVersion: 100, roomCode: undefined });
+    assert.deepStrictEqual(legacyJoin, {
+      role: "student",
+      clientVersion: 100,
+      roomCode: undefined,
+    });
   });
 });
 
-describe('Ramer-Douglas-Peucker (RDP) Simplification', () => {
-  it('should reduce collinear points along a straight line to endpoints', () => {
+describe("Ramer-Douglas-Peucker (RDP) Simplification", () => {
+  it("should reduce collinear points along a straight line to endpoints", () => {
     // WHY: Constant straight lines produce redundant packets that waste bandwidth
     const line = [
       { x: 0, y: 0 },
@@ -179,7 +232,7 @@ describe('Ramer-Douglas-Peucker (RDP) Simplification', () => {
     assert.deepStrictEqual(simplified[1], { x: 40, y: 40 });
   });
 
-  it('should preserve sharp corners that exceed epsilon tolerance', () => {
+  it("should preserve sharp corners that exceed epsilon tolerance", () => {
     // WHY: Handwriting legibility requires preserving intentional sharp direction changes
     const corner = [
       { x: 0, y: 0 },
@@ -191,9 +244,13 @@ describe('Ramer-Douglas-Peucker (RDP) Simplification', () => {
     assert.deepStrictEqual(simplified[1], { x: 50, y: 100 });
   });
 
-  it('should compute zero perpendicular distance for points directly on segment', () => {
+  it("should compute zero perpendicular distance for points directly on segment", () => {
     // WHY: Validates distance calculation correctness for collinear test cases
-    const d = perpendicularDistance({ x: 5, y: 5 }, { x: 0, y: 0 }, { x: 10, y: 10 });
+    const d = perpendicularDistance(
+      { x: 5, y: 5 },
+      { x: 0, y: 0 },
+      { x: 10, y: 10 },
+    );
     assert.ok(Math.abs(d) < 1e-6);
   });
 });

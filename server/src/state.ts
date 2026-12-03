@@ -11,7 +11,7 @@ import {
   decodeSlideChange,
   decodeSlideData,
   decodeClear,
-} from '@lowcast/shared';
+} from "@lowcast/shared";
 
 export interface LectureState {
   currentSlideIndex: number;
@@ -21,6 +21,7 @@ export interface LectureState {
   slideStrokes: Map<number, Map<number, Uint8Array[]>>; // slideIndex -> strokeId -> frames
   slideChunks: Map<number, Map<string, Uint8Array>>; // slideIndex -> chunkKey -> frame
   recentAudioFrames: Uint8Array[];
+  lastAiRecapFrame: Uint8Array | null;
 }
 
 export class LectureStore {
@@ -29,18 +30,22 @@ export class LectureStore {
   private readonly state: LectureState = {
     currentSlideIndex: 0,
     totalSlides: 1,
-    currentSlideId: 'slide-0',
+    currentSlideId: "slide-0",
     lastSlideChangeFrame: null,
     slideStrokes: new Map(),
     slideChunks: new Map(),
     recentAudioFrames: [],
+    lastAiRecapFrame: null,
   };
 
   /**
    * Assigns sequential ID and appends frame to event log.
    * WHY: Central sequence stamping guarantees monotonic ordering across all peers.
    */
-  public recordAndAssignSequence(frame: Uint8Array): { seq: number; header: EventHeader } {
+  public recordAndAssignSequence(frame: Uint8Array): {
+    seq: number;
+    header: EventHeader;
+  } {
     const header = unpackHeader(frame);
     const assignedSeq = this.nextSeq++;
 
@@ -76,7 +81,10 @@ export class LectureStore {
       case EventType.AUDIO_CHUNK: {
         const maxFrames = Math.max(
           10,
-          Math.ceil((ActiveConfig.lateJoinAudioHistorySec * 1000) / Math.max(20, ActiveConfig.audioChunkDurationMs))
+          Math.ceil(
+            (ActiveConfig.lateJoinAudioHistorySec * 1000) /
+              Math.max(20, ActiveConfig.audioChunkDurationMs),
+          ),
         );
         this.state.recentAudioFrames.push(new Uint8Array(frame));
         if (this.state.recentAudioFrames.length > maxFrames) {
@@ -84,12 +92,17 @@ export class LectureStore {
         }
         break;
       }
+      case EventType.AI_RECAP:
+        this.state.lastAiRecapFrame = new Uint8Array(frame);
+        break;
       case EventType.CLEAR: {
         const c = decodeClear(payload);
         if (c.scope === 1) {
           // Reset entire lecture presentation state and all ink
           this.state.slideStrokes.clear();
           this.state.slideChunks.clear();
+          this.state.recentAudioFrames = [];
+          this.state.lastAiRecapFrame = null;
           this.state.lastSlideChangeFrame = null;
           this.state.totalSlides = 1;
           this.state.currentSlideIndex = 0;
@@ -138,7 +151,9 @@ export class LectureStore {
       if (!this.state.slideStrokes.has(this.state.currentSlideIndex)) {
         this.state.slideStrokes.set(this.state.currentSlideIndex, new Map());
       }
-      this.state.slideStrokes.get(this.state.currentSlideIndex)!.set(strokeId, [new Uint8Array(frame)]);
+      this.state.slideStrokes
+        .get(this.state.currentSlideIndex)!
+        .set(strokeId, [new Uint8Array(frame)]);
     }
   }
 
@@ -149,7 +164,9 @@ export class LectureStore {
   private handleStrokeAppend(payload: Uint8Array, frame: Uint8Array): void {
     if (payload.byteLength >= 2) {
       const strokeId = (payload[0] << 8) | payload[1];
-      const strokesMap = this.state.slideStrokes.get(this.state.currentSlideIndex);
+      const strokesMap = this.state.slideStrokes.get(
+        this.state.currentSlideIndex,
+      );
       const strokeList = strokesMap?.get(strokeId);
       if (strokeList) {
         strokeList.push(new Uint8Array(frame));
@@ -174,19 +191,28 @@ export class LectureStore {
       frames.push(this.state.lastSlideChangeFrame);
     }
 
-    const currentSlideChunks = this.state.slideChunks.get(this.state.currentSlideIndex);
+    // 1b. Send rolling AI recap for instant late-joiner context
+    if (this.state.lastAiRecapFrame) {
+      frames.push(this.state.lastAiRecapFrame);
+    }
+
+    const currentSlideChunks = this.state.slideChunks.get(
+      this.state.currentSlideIndex,
+    );
 
     // 2. Send PREVIEW chunks (quality = 0) first for instant visual feedback
     if (currentSlideChunks) {
       for (const [key, chunkFrame] of currentSlideChunks.entries()) {
-        if (key.startsWith('0-')) {
+        if (key.startsWith("0-")) {
           frames.push(chunkFrame);
         }
       }
     }
 
     // 3. Send all active strokes on the current slide in order so drawings appear right away
-    const currentStrokes = this.state.slideStrokes.get(this.state.currentSlideIndex);
+    const currentStrokes = this.state.slideStrokes.get(
+      this.state.currentSlideIndex,
+    );
     if (currentStrokes) {
       for (const strokeFrames of currentStrokes.values()) {
         for (const f of strokeFrames) {
@@ -198,7 +224,7 @@ export class LectureStore {
     // 4. Send FULL quality chunks (quality = 1) trickling in background
     if (currentSlideChunks) {
       for (const [key, chunkFrame] of currentSlideChunks.entries()) {
-        if (key.startsWith('1-')) {
+        if (key.startsWith("1-")) {
           frames.push(chunkFrame);
         }
       }
@@ -216,6 +242,41 @@ export class LectureStore {
       slideIndex: this.state.currentSlideIndex,
       totalSlides: this.state.totalSlides,
     };
+  }
+
+  /**
+   * Reassembles active slide PREVIEW (quality=0) WebP bytes for Gemini multimodal grounding.
+   */
+  public getActiveSlidePreviewWebP(): Uint8Array | null {
+    const chunksMap = this.state.slideChunks.get(this.state.currentSlideIndex);
+    if (!chunksMap) return null;
+
+    const decodedChunks: { index: number; total: number; data: Uint8Array }[] =
+      [];
+    for (const [key, frame] of chunksMap.entries()) {
+      if (!key.startsWith("0-")) continue;
+      const sd = decodeSlideData(frame.subarray(9));
+      decodedChunks.push({
+        index: sd.chunkIndex,
+        total: sd.totalChunks,
+        data: sd.data,
+      });
+    }
+    if (decodedChunks.length === 0) return null;
+
+    decodedChunks.sort((a, b) => a.index - b.index);
+    const totalExpected = decodedChunks[0].total;
+    if (decodedChunks.length < totalExpected) return null;
+
+    let totalBytes = 0;
+    for (const c of decodedChunks) totalBytes += c.data.byteLength;
+    const out = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of decodedChunks) {
+      out.set(c.data, offset);
+      offset += c.data.byteLength;
+    }
+    return out;
   }
 
   public getEventLog(): readonly Uint8Array[] {
