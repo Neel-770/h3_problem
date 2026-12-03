@@ -3,6 +3,22 @@
 import { useEffect, useRef, useState, useCallback, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Radio,
+  GraduationCap,
+  Volume2,
+  VolumeX,
+  Captions,
+  Sparkles,
+  Terminal,
+  Maximize2,
+  Minimize2,
+  PhoneOff,
+  Send,
+  X,
+  Trash2,
+  Zap,
+} from "lucide-react";
+import {
   EventType,
   EventHeader,
   SlideQuality,
@@ -64,7 +80,13 @@ export default function StudentPage() {
   const [userName, setUserName] = useState("Alex Rivera");
   const [roomCode, setRoomCode] = useState("room-101");
   const [connected, setConnected] = useState(false);
-  const [audioState, setAudioState] = useState<"off" | "on" | "muted">("off");
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [audioSuspended, setAudioSuspended] = useState(false);
+  const [showCaptions, setShowCaptions] = useState(true);
+  const [drawerTab, setDrawerTab] = useState<"ai" | "logs" | null>(null);
+  const [hasUnreadAi, setHasUnreadAi] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
   const [liveCaption, setLiveCaption] = useState(
     "Waiting for teacher voice...",
   );
@@ -87,6 +109,7 @@ export default function StudentPage() {
   });
 
   // DOM & engine refs
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const slideCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const clientRef = useRef<NetworkClient | null>(null);
@@ -464,7 +487,18 @@ export default function StudentPage() {
     [handleSlideChange],
   );
 
-  // Mount-once initialization for WebSocket, AudioPlayoutEngine, IndexedDB cache, and rAF playout loop
+  // Sync fullscreen state when user presses Esc or toggles fullscreen
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
+  }, []);
+
+  // Mount-once initialization for WebSocket, always-on AudioPlayoutEngine, IndexedDB cache, and rAF playout loop
   useEffect(() => {
     studentStartTimeRef.current = performance.now();
 
@@ -483,8 +517,32 @@ export default function StudentPage() {
       slideCtx.fillRect(0, 0, slideCanvas.width, slideCanvas.height);
     }
 
+    // Audio is always enabled automatically on entry
     const player = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
     audioPlayerRef.current = player;
+
+    const unlockAudio = () => {
+      void player.resumeIfSuspended().then((running) => {
+        if (running) {
+          setAudioSuspended(false);
+        }
+      });
+    };
+
+    void player
+      .enable()
+      .then(() => {
+        if (!player.isContextRunning()) {
+          setAudioSuspended(true);
+        }
+      })
+      .catch(() => {
+        // Unsupported browser WebCodecs audio; visuals continue seamlessly
+      });
+
+    window.addEventListener("pointerdown", unlockAudio, { passive: true });
+    window.addEventListener("keydown", unlockAudio, { passive: true });
+    window.addEventListener("touchstart", unlockAudio, { passive: true });
 
     const client = new NetworkClient("student", {
       roomCode: activeRoom,
@@ -520,6 +578,7 @@ export default function StudentPage() {
         case EventType.AI_RECAP: {
           const recap = decodeAiRecap(payload);
           setAiRecap(recap.summary);
+          setHasUnreadAi(true);
           logStudentEvent(header, `AI Recap (Slide #${recap.slideIndex + 1})`);
           break;
         }
@@ -586,6 +645,9 @@ export default function StudentPage() {
     const telemetryInterval = window.setInterval(() => {
       telemetryRef.current.recordBuffer(player.getBufferLevelMs());
       setMetrics(telemetryRef.current.tick());
+      if (player.isContextRunning()) {
+        setAudioSuspended(false);
+      }
     }, 500);
 
     // Hydrate IndexedDB slide cache for 0-byte recovery on refresh/reconnect
@@ -625,6 +687,9 @@ export default function StudentPage() {
     return () => {
       cancelAnimationFrame(rafId);
       window.clearInterval(telemetryInterval);
+      window.removeEventListener("pointerdown", unlockAudio);
+      window.removeEventListener("keydown", unlockAudio);
+      window.removeEventListener("touchstart", unlockAudio);
       unsubStatus();
       unsubFrame();
       player.stop();
@@ -637,27 +702,29 @@ export default function StudentPage() {
     renderImageToSlideCanvas,
   ]);
 
-  const handleToggleAudio = async () => {
+  const handleToggleSpeakerMute = () => {
     const player = audioPlayerRef.current;
     if (!player) return;
-
-    if (!player.isEnabled()) {
-      try {
-        await player.enable();
-        setAudioState("on");
-      } catch (err) {
-        alert(
-          err instanceof Error
-            ? err.message
-            : "WebCodecs audio playout is not supported.",
-        );
-      }
-      return;
-    }
-
+    void player.resumeIfSuspended().then((running) => {
+      if (running) setAudioSuspended(false);
+    });
     const nextMuted = !player.isMuted();
     player.setMuted(nextMuted);
-    setAudioState(nextMuted ? "muted" : "on");
+    setAudioMuted(nextMuted);
+  };
+
+  const handleToggleFullscreen = async () => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    try {
+      if (!document.fullscreenElement) {
+        await el.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen rejection if browser blocks it
+    }
   };
 
   const handleAskGemini = async (e: FormEvent) => {
@@ -666,7 +733,7 @@ export default function StudentPage() {
     if (!q) return;
 
     setAskingAi(true);
-    setAiAnswer("Asking Gemini...");
+    setAiAnswer("Thinking...");
 
     const apiBase =
       process.env.NEXT_PUBLIC_API_URL ||
@@ -686,6 +753,14 @@ export default function StudentPage() {
     }
   };
 
+  const toggleDrawer = (tab: "ai" | "logs") => {
+    setDrawerTab((prev) => {
+      const next = prev === tab ? null : tab;
+      if (next === "ai") setHasUnreadAi(false);
+      return next;
+    });
+  };
+
   const totalColor =
     metrics.totalKbps > 60
       ? "var(--accent-red)"
@@ -694,276 +769,412 @@ export default function StudentPage() {
         : "var(--accent-cyan)";
 
   return (
-    <>
-      <header>
-        <div className="logo">🧑‍🎓 LowCast Student Viewer</div>
-        <div
-          style={{
-            display: "flex",
-            gap: "0.75rem",
-            alignItems: "center",
-            flexWrap: "wrap",
-          }}
-        >
-          <span
-            className="badge"
-            style={{
-              background: "rgba(6, 182, 212, 0.2)",
-              color: "#22d3ee",
-              border: "1px solid #06b6d4",
-            }}
-          >
-            🧑‍🎓 {userName}
-          </span>
-          <span
-            className="badge"
-            style={{
-              background: "rgba(148, 163, 184, 0.15)",
-              color: "#cbd5e1",
-              border: "1px solid #475569",
-            }}
-          >
-            Room: {roomCode}
-          </span>
+    <div className="meeting-shell">
+      {/* Top Meeting Header */}
+      <header className="meeting-topbar">
+        <div className="meeting-topbar-group">
+          <div className="logo">
+            <span className="logo-icon">
+              <Radio size={18} strokeWidth={2.2} />
+            </span>
+            <span>LowCast</span>
+          </div>
+          <span className="badge badge-neutral">Room: {roomCode}</span>
           <span
             className={`badge ${connected ? "badge-connected" : "badge-disconnected"}`}
           >
-            {connected ? "Connected (Student)" : "Disconnected"}
+            <span className="status-dot" />
+            {connected ? "Connected" : "Reconnecting"}
           </span>
-          <button
-            onClick={() => void handleToggleAudio()}
-            className="btn"
-            style={{
-              padding: "0.25rem 0.65rem",
-              fontSize: "0.8rem",
-              cursor: "pointer",
-              background:
-                audioState === "on"
-                  ? "#15803d"
-                  : audioState === "muted"
-                    ? "#b45309"
-                    : "#0f766e",
-            }}
-          >
-            {audioState === "on"
-              ? "🔊 Audio On (Mute)"
-              : audioState === "muted"
-                ? "🔇 Audio Muted (Unmute)"
-                : "🔊 Enable Audio"}
-          </button>
-          <button
-            onClick={() => void signOut().then(() => router.push("/"))}
-            className="btn btn-secondary"
-            style={{
-              padding: "0.25rem 0.65rem",
-              fontSize: "0.8rem",
-              cursor: "pointer",
-            }}
-          >
-            🚪 Sign Out
-          </button>
+        </div>
+
+        <div className="telemetry-strip">
+          <div className="telemetry-item">
+            <span className="telemetry-label">Total:</span>
+            <span className="telemetry-value" style={{ color: totalColor }}>
+              {metrics.totalKbps.toFixed(1)}/{metrics.capKbps} kbps
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Audio:</span>
+            <span className="telemetry-value">
+              {metrics.audioKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Ink:</span>
+            <span className="telemetry-value">
+              {metrics.inkKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Slides:</span>
+            <span className="telemetry-value">
+              {metrics.slidesKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Drift:</span>
+            <span className="telemetry-value">{metrics.driftMs}ms</span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Buf:</span>
+            <span className="telemetry-value">{metrics.bufferLevelMs}ms</span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Loss:</span>
+            <span className="telemetry-value">
+              {metrics.packetLossPercent.toFixed(1)}%
+            </span>
+          </div>
+        </div>
+
+        <div className="meeting-topbar-group">
+          <span className="badge badge-role">
+            <GraduationCap size={13} />
+            {userName}
+          </span>
         </div>
       </header>
 
-      <div className="telemetry-bar">
-        <div className="telemetry-item">
-          <span className="telemetry-label">Total Bandwidth:</span>
-          <span className="telemetry-value" style={{ color: totalColor }}>
-            {metrics.totalKbps.toFixed(2)} kbps
-          </span>
-          <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
-            / {metrics.capKbps} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Ink:</span>
-          <span className="telemetry-value" style={{ color: "#38bdf8" }}>
-            {metrics.inkKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Slides:</span>
-          <span className="telemetry-value">
-            {metrics.slidesKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Audio:</span>
-          <span className="telemetry-value">
-            {metrics.audioKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Control:</span>
-          <span className="telemetry-value">
-            {metrics.controlKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Drift:</span>
-          <span className="telemetry-value">{metrics.driftMs} ms</span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Buffer:</span>
-          <span className="telemetry-value">{metrics.bufferLevelMs} ms</span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Packet Loss:</span>
-          <span className="telemetry-value">
-            {metrics.packetLossPercent.toFixed(1)}%
-          </span>
-        </div>
-      </div>
-
-      <main className="container">
-        <div className="card" style={{ padding: "0.5rem" }}>
-          <div
-            style={{
-              position: "relative",
-              width: "100%",
-              aspectRatio: "16 / 9",
-              background: "#ffffff",
-              borderRadius: "0.375rem",
-              overflow: "hidden",
-            }}
-          >
-            <canvas
-              ref={slideCanvasRef}
-              width={1280}
-              height={720}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                height: "100%",
-              }}
-            />
-            <canvas
-              ref={inkCanvasRef}
-              width={1280}
-              height={720}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                height: "100%",
-                pointerEvents: "none",
-              }}
-            />
-          </div>
-        </div>
-
-        <div
-          className="card"
-          style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}
-        >
-          <div
-            style={{ fontSize: "0.85rem", color: "#34d399", fontWeight: 600 }}
-          >
-            ✨ Live Captions:
-            <span
-              style={{
-                color: "var(--text-primary)",
-                fontWeight: 400,
-                marginLeft: "0.5rem",
-              }}
-            >
-              {liveCaption}
-            </span>
-          </div>
-
-          {aiRecap && (
-            <div
-              style={{
-                background: "rgba(56, 189, 248, 0.08)",
-                border: "1px solid rgba(56, 189, 248, 0.3)",
-                borderRadius: "0.375rem",
-                padding: "0.65rem 0.85rem",
-                fontSize: "0.85rem",
-                whiteSpace: "pre-line",
-              }}
-            >
-              <strong style={{ color: "#38bdf8" }}>
-                ⚡ What You Missed (Gemini Recap):
-              </strong>
-              <div style={{ marginTop: "0.25rem", color: "#e2e8f0" }}>
-                {aiRecap}
-              </div>
+      {/* Main Presentation Stage + Collapsible Drawer */}
+      <main className="meeting-main">
+        <div ref={stageContainerRef} className="stage-container">
+          <div className="stage-viewport">
+            <div className="stage-frame">
+              <canvas
+                ref={slideCanvasRef}
+                width={1280}
+                height={720}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  height: "100%",
+                }}
+              />
+              <canvas
+                ref={inkCanvasRef}
+                width={1280}
+                height={720}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+                }}
+              />
             </div>
-          )}
 
-          <form
-            onSubmit={(e) => void handleAskGemini(e)}
-            style={{
-              display: "flex",
-              gap: "0.5rem",
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
-            <input
-              type="text"
-              className="form-input"
-              placeholder="Ask Gemini about the active slide or lecture..."
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              style={{ flex: 1, minWidth: "200px", margin: 0 }}
-            />
-            <button type="submit" disabled={askingAi} className="btn">
-              {askingAi ? "Thinking..." : "Ask Gemini"}
-            </button>
-          </form>
-
-          {aiAnswer && (
-            <div
-              style={{
-                fontSize: "0.85rem",
-                color: "#cbd5e1",
-                background: "rgba(15, 23, 42, 0.6)",
-                padding: "0.5rem 0.75rem",
-                borderRadius: "0.375rem",
-              }}
-            >
-              {aiAnswer}
+            <div className="stage-overlay-topright">
+              {audioSuspended && !audioMuted && (
+                <button
+                  type="button"
+                  onClick={() => void audioPlayerRef.current?.resumeIfSuspended()}
+                  className="stage-pill-btn"
+                  style={{ borderColor: "var(--accent-amber)", color: "#fbbf24" }}
+                >
+                  <Volume2 size={14} />
+                  <span>Click anywhere to unmute browser audio</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className="stage-pill-btn"
+                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              >
+                {isFullscreen ? (
+                  <Minimize2 size={14} />
+                ) : (
+                  <Maximize2 size={14} />
+                )}
+                <span>{isFullscreen ? "Exit" : "Fullscreen"}</span>
+              </button>
             </div>
-          )}
+
+            {showCaptions && (
+              <div className="captions-overlay">
+                <Captions
+                  size={15}
+                  style={{ color: "#34d399", flexShrink: 0 }}
+                />
+                <span>{liveCaption}</span>
+              </div>
+            )}
+          </div>
         </div>
 
-        <div className="card">
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              marginBottom: "0.5rem",
-            }}
-          >
-            <h4 style={{ fontSize: "0.9rem", color: "var(--text-muted)" }}>
-              Live Event Stream (Binary Frame Receiver):
-            </h4>
-            <button
-              onClick={() => setLogs([])}
-              className="btn btn-secondary"
-              style={{ padding: "0.2rem 0.6rem", fontSize: "0.8rem" }}
-            >
-              Clear Feed
-            </button>
-          </div>
-          <div className="log-box" style={{ maxHeight: "180px" }}>
-            {logs.map((item) => (
-              <div key={item.id} className="log-entry">
-                <span className="log-time">
-                  [#{item.seq}|{item.timestamp}ms]
-                </span>
-                <span className="log-type">{item.typeName}</span>
-                <span className="log-info">{item.detail}</span>
+        {drawerTab && (
+          <aside className="meeting-drawer">
+            <div className="drawer-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+                {drawerTab === "ai" ? (
+                  <>
+                    <Sparkles size={15} style={{ color: "var(--accent-cyan)" }} />
+                    <span>AI Companion</span>
+                  </>
+                ) : (
+                  <>
+                    <Terminal size={15} style={{ color: "var(--accent-cyan)" }} />
+                    <span>Binary Event Stream</span>
+                  </>
+                )}
               </div>
-            ))}
-          </div>
-        </div>
+              <button
+                type="button"
+                className="icon-close-btn"
+                onClick={() => setDrawerTab(null)}
+                aria-label="Close side panel"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="drawer-tabs">
+              <button
+                type="button"
+                className={`drawer-tab ${drawerTab === "ai" ? "active" : ""}`}
+                onClick={() => {
+                  setDrawerTab("ai");
+                  setHasUnreadAi(false);
+                }}
+              >
+                <Sparkles size={14} />
+                <span>AI Notes</span>
+              </button>
+              <button
+                type="button"
+                className={`drawer-tab ${drawerTab === "logs" ? "active" : ""}`}
+                onClick={() => setDrawerTab("logs")}
+              >
+                <Terminal size={14} />
+                <span>Packet Log</span>
+              </button>
+            </div>
+
+            {drawerTab === "ai" ? (
+              <div className="drawer-body">
+                {aiRecap ? (
+                  <div
+                    style={{
+                      background: "rgba(6, 182, 212, 0.08)",
+                      border: "1px solid rgba(6, 182, 212, 0.3)",
+                      borderRadius: "0.45rem",
+                      padding: "0.7rem",
+                      fontSize: "0.82rem",
+                      whiteSpace: "pre-line",
+                    }}
+                  >
+                    <div
+                      style={{
+                        color: "var(--accent-cyan)",
+                        fontWeight: 600,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.35rem",
+                        marginBottom: "0.3rem",
+                      }}
+                    >
+                      <Zap size={14} />
+                      <span>What You Missed (Recap)</span>
+                    </div>
+                    <div style={{ color: "#e2e8f0" }}>{aiRecap}</div>
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      fontSize: "0.8rem",
+                      color: "var(--text-muted)",
+                      padding: "0.65rem",
+                      border: "1px dashed var(--border-color)",
+                      borderRadius: "0.45rem",
+                    }}
+                  >
+                    Ask questions about the current slide or lecture anytime
+                    below.
+                  </div>
+                )}
+
+                {aiAnswer && (
+                  <div
+                    style={{
+                      fontSize: "0.82rem",
+                      color: "#e2e8f0",
+                      background: "rgba(9, 13, 22, 0.7)",
+                      border: "1px solid var(--border-color)",
+                      padding: "0.65rem",
+                      borderRadius: "0.45rem",
+                      whiteSpace: "pre-line",
+                    }}
+                  >
+                    {aiAnswer}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => void handleAskGemini(e)}
+                  style={{
+                    marginTop: "auto",
+                    display: "flex",
+                    gap: "0.45rem",
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="Ask about this slide..."
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    style={{ flex: 1, padding: "0.5rem 0.65rem", fontSize: "0.82rem" }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={askingAi}
+                    className="btn"
+                    style={{ padding: "0.5rem 0.75rem" }}
+                    aria-label="Send question"
+                  >
+                    <Send size={15} />
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="drawer-body">
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                  }}
+                >
+                  <span
+                    style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}
+                  >
+                    Control: {metrics.controlKbps.toFixed(2)} kbps
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLogs([])}
+                    className="tool-btn"
+                  >
+                    <Trash2 size={13} />
+                    <span>Clear</span>
+                  </button>
+                </div>
+                <div className="log-box">
+                  {logs.map((item) => (
+                    <div key={item.id} className="log-entry">
+                      <span className="log-time">
+                        [#{item.seq}|{item.timestamp}ms]
+                      </span>
+                      <span className="log-type">{item.typeName}</span>
+                      <span className="log-info">{item.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
       </main>
-    </>
+
+      {/* Bottom Meeting Control Dock */}
+      <footer className="meeting-dock">
+        <div className="dock-group dock-hide-mobile">
+          <span
+            style={{
+              fontSize: "0.78rem",
+              color: "var(--text-muted)",
+              fontFamily: "ui-monospace, monospace",
+            }}
+          >
+            {roomCode} · {metrics.capKbps} kbps cap
+          </span>
+        </div>
+
+        <div className="dock-group">
+          <button
+            type="button"
+            onClick={handleToggleSpeakerMute}
+            className={`dock-btn ${audioMuted ? "dock-btn-warn" : "dock-btn-live"}`}
+            title={audioMuted ? "Unmute speaker" : "Mute speaker"}
+          >
+            {audioMuted ? <VolumeX size={16} /> : <Volume2 size={16} />}
+            <span>{audioMuted ? "Audio Muted" : "Audio Live"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowCaptions((v) => !v)}
+            className={`dock-btn ${showCaptions ? "dock-btn-active" : ""}`}
+            title="Toggle live captions"
+          >
+            <Captions size={16} />
+            <span>Captions</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => toggleDrawer("ai")}
+            className={`dock-btn ${drawerTab === "ai" ? "dock-btn-active" : ""}`}
+            title="AI Companion & Recap"
+          >
+            <Sparkles size={16} />
+            <span>AI Notes</span>
+            {hasUnreadAi && <span className="unread-dot" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => toggleDrawer("logs")}
+            className={`dock-btn ${drawerTab === "logs" ? "dock-btn-active" : ""}`}
+            title="Packet Stream & Telemetry"
+          >
+            <Terminal size={16} />
+            <span>Stream</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleFullscreen()}
+            className={`dock-btn ${isFullscreen ? "dock-btn-active" : ""}`}
+            title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+          >
+            {isFullscreen ? (
+              <Minimize2 size={16} />
+            ) : (
+              <Maximize2 size={16} />
+            )}
+            <span>{isFullscreen ? "Exit Fullscreen" : "Fullscreen"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void signOut().then(() => router.push("/"))}
+            className="dock-btn dock-btn-danger"
+            title="Leave Classroom"
+          >
+            <PhoneOff size={16} />
+            <span>Leave</span>
+          </button>
+        </div>
+
+        <div className="dock-group dock-hide-mobile">
+          <span
+            style={{
+              fontSize: "0.78rem",
+              color: "var(--text-muted)",
+              fontFamily: "ui-monospace, monospace",
+            }}
+          >
+            Playout: {metrics.bufferLevelMs} ms
+          </span>
+        </div>
+      </footer>
+    </div>
   );
 }

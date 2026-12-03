@@ -4,6 +4,20 @@ import { useEffect, useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
+  Radio,
+  Presentation,
+  GraduationCap,
+  LogIn,
+  UserPlus,
+  Zap,
+  Clock,
+  RefreshCw,
+  ArrowRight,
+  UserCheck,
+  LogOut,
+  ShieldCheck,
+} from "lucide-react";
+import {
   UserRole,
   AuthSession,
   signIn,
@@ -23,11 +37,9 @@ export default function HomePage() {
     isError: boolean;
   } | null>(null);
 
-  // Sign In form state
   const [signinEmail, setSigninEmail] = useState("teacher@lowcast.io");
   const [signinPassword, setSigninPassword] = useState("teacher123");
 
-  // Sign Up form state
   const [signupName, setSignupName] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
@@ -64,12 +76,12 @@ export default function HomePage() {
 
     const targetRole = result.user?.role || role;
     setAlert({
-      message: `Welcome back, ${result.user?.name}! Launching classroom...`,
+      message: `Welcome back, ${result.user?.name}. Joining room...`,
       isError: false,
     });
     setTimeout(() => {
       router.push(targetRole === "teacher" ? "/teacher" : "/student");
-    }, 350);
+    }, 250);
   };
 
   const handleSignUpSubmit = async (e: FormEvent) => {
@@ -96,7 +108,7 @@ export default function HomePage() {
     if (result.needsConfirmation) {
       setAlert({
         message:
-          "Account created! Please check your email to confirm your address, then sign in.",
+          "Account created. Please check your email to confirm your address, then sign in.",
         isError: false,
       });
       setTab("signin");
@@ -104,23 +116,23 @@ export default function HomePage() {
     }
 
     setAlert({
-      message: "Account created successfully! Entering classroom...",
+      message: "Account created. Entering meeting room...",
       isError: false,
     });
     setTimeout(() => {
       router.push(role === "teacher" ? "/teacher" : "/student");
-    }, 350);
+    }, 250);
   };
 
   const handleQuickDemo = (demoRole: UserRole) => {
     const user = quickDemoLogin(demoRole);
     setAlert({
-      message: `Logged in as demo ${demoRole}: ${user.name}. Redirecting...`,
+      message: `Signed in as ${user.name}. Joining room...`,
       isError: false,
     });
     setTimeout(() => {
       router.push(demoRole === "teacher" ? "/teacher" : "/student");
-    }, 300);
+    }, 200);
   };
 
   const handleSwitchAccount = async () => {
@@ -132,78 +144,80 @@ export default function HomePage() {
   return (
     <>
       <header>
-        <div className="logo">📡 LowCast</div>
-        <div style={{ display: "flex", gap: "0.75rem", alignItems: "center" }}>
-          <span className="badge badge-connected">Hard 64 kbps Budget</span>
+        <div className="logo">
+          <span className="logo-icon">
+            <Radio size={20} strokeWidth={2.2} />
+          </span>
+          <span>LowCast</span>
+        </div>
+        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <span className="badge badge-connected">
+            <ShieldCheck size={13} />
+            64 kbps Cap
+          </span>
         </div>
       </header>
 
       <main className="container">
-        <div style={{ textAlign: "center", marginBottom: "2rem" }}>
+        <div style={{ textAlign: "center", marginBottom: "1.5rem" }}>
           <h1
             style={{
-              fontSize: "2.25rem",
+              fontSize: "1.95rem",
               fontWeight: 800,
-              marginBottom: "0.5rem",
+              marginBottom: "0.4rem",
               letterSpacing: "-0.02em",
             }}
           >
-            LowCast Live Lecture Platform
+            LowCast Live Classroom
           </h1>
           <p
             style={{
               color: "var(--text-muted)",
-              maxWidth: "620px",
+              maxWidth: "560px",
               margin: "0 auto",
-              fontSize: "1rem",
+              fontSize: "0.95rem",
             }}
           >
-            Ultra-low bandwidth synchronized classroom running under a strict{" "}
-            <strong>64 kbps total per-student ceiling</strong>.
+            Synchronized slides, vector whiteboard, and voice built for{" "}
+            <strong style={{ color: "var(--text-primary)" }}>
+              64 kbps networks
+            </strong>
+            .
           </p>
         </div>
 
         <div className="auth-wrapper">
           {session && session.user ? (
             <div className="session-card">
-              <div style={{ fontSize: "2.5rem", marginBottom: "0.5rem" }}>
-                👋
+              <div
+                className="role-card-icon"
+                style={{ width: 48, height: 48, marginBottom: "0.75rem" }}
+              >
+                <UserCheck size={24} />
               </div>
-              <h2 style={{ fontSize: "1.35rem", marginBottom: "0.25rem" }}>
-                Welcome back,{" "}
+              <h2 style={{ fontSize: "1.25rem", marginBottom: "0.25rem" }}>
+                Ready to join,{" "}
                 <span style={{ color: "var(--accent-cyan)" }}>
                   {session.user.name}
                 </span>
-                !
               </h2>
               <div
                 style={{
                   display: "flex",
                   justifyContent: "center",
-                  gap: "0.75rem",
-                  margin: "0.75rem 0 1.5rem 0",
+                  gap: "0.55rem",
+                  margin: "0.75rem 0 1.25rem 0",
                 }}
               >
-                <span
-                  className="badge"
-                  style={{
-                    background: "rgba(59, 130, 246, 0.2)",
-                    color: "#60a5fa",
-                    border: "1px solid #3b82f6",
-                  }}
-                >
-                  {session.user.role === "teacher"
-                    ? "👨‍🏫 Teacher"
-                    : "🧑‍🎓 Student"}
+                <span className="badge badge-role">
+                  {session.user.role === "teacher" ? (
+                    <Presentation size={13} />
+                  ) : (
+                    <GraduationCap size={13} />
+                  )}
+                  {session.user.role === "teacher" ? "Host / Teacher" : "Student"}
                 </span>
-                <span
-                  className="badge"
-                  style={{
-                    background: "rgba(148, 163, 184, 0.2)",
-                    color: "#cbd5e1",
-                    border: "1px solid #475569",
-                  }}
-                >
+                <span className="badge badge-neutral">
                   Room: {session.user.roomCode || "room-101"}
                 </span>
               </div>
@@ -212,7 +226,7 @@ export default function HomePage() {
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: "0.75rem",
+                  gap: "0.65rem",
                 }}
               >
                 <Link
@@ -222,27 +236,30 @@ export default function HomePage() {
                   className="btn"
                   style={{
                     textDecoration: "none",
-                    padding: "0.75rem",
-                    fontSize: "1.05rem",
+                    padding: "0.7rem",
+                    fontSize: "0.98rem",
                   }}
                 >
-                  Launch{" "}
-                  {session.user.role === "teacher"
-                    ? "Teacher Workspace"
-                    : "Student Viewer"}{" "}
-                  ▶
+                  <span>
+                    Join{" "}
+                    {session.user.role === "teacher"
+                      ? "Teacher Studio"
+                      : "Classroom"}
+                  </span>
+                  <ArrowRight size={17} />
                 </Link>
                 <button
                   onClick={() => void handleSwitchAccount()}
                   className="btn btn-secondary"
-                  style={{ fontSize: "0.9rem" }}
+                  style={{ fontSize: "0.86rem" }}
                 >
-                  Sign In with a Different Account
+                  <LogOut size={15} />
+                  <span>Switch Account</span>
                 </button>
               </div>
             </div>
           ) : (
-            <div className="card" style={{ padding: "1.75rem" }}>
+            <div className="card" style={{ padding: "1.5rem" }}>
               <div className="auth-tabs">
                 <button
                   type="button"
@@ -252,7 +269,8 @@ export default function HomePage() {
                     setAlert(null);
                   }}
                 >
-                  Sign In
+                  <LogIn size={16} />
+                  <span>Sign In</span>
                 </button>
                 <button
                   type="button"
@@ -262,14 +280,14 @@ export default function HomePage() {
                     setAlert(null);
                   }}
                 >
-                  Create Account
+                  <UserPlus size={16} />
+                  <span>Create Account</span>
                 </button>
               </div>
 
               {alert && (
                 <div
                   className={`auth-alert ${alert.isError ? "auth-alert-error" : "auth-alert-success"}`}
-                  style={{ display: "block" }}
                 >
                   {alert.message}
                 </div>
@@ -279,31 +297,35 @@ export default function HomePage() {
                 className="form-label"
                 style={{
                   textAlign: "left",
-                  marginBottom: "0.5rem",
+                  marginBottom: "0.45rem",
                   fontWeight: 600,
                 }}
               >
-                Choose Your Role:
+                Select Meeting Role
               </label>
               <div className="role-selector">
                 <div
                   className={`role-card ${role === "teacher" ? "selected" : ""}`}
                   onClick={() => handleSelectRole("teacher")}
                 >
-                  <span className="role-card-icon">👨‍🏫</span>
+                  <span className="role-card-icon">
+                    <Presentation size={20} />
+                  </span>
                   <div className="role-card-title">Teacher / Host</div>
                   <div className="role-card-desc">
-                    Broadcast slides, draw vector ink &amp; stream voice
+                    Present slides, annotate &amp; stream voice
                   </div>
                 </div>
                 <div
                   className={`role-card ${role === "student" ? "selected" : ""}`}
                   onClick={() => handleSelectRole("student")}
                 >
-                  <span className="role-card-icon">🧑‍🎓</span>
+                  <span className="role-card-icon">
+                    <GraduationCap size={20} />
+                  </span>
                   <div className="role-card-title">Student / Viewer</div>
                   <div className="role-card-desc">
-                    Synchronized whiteboard &amp; audio under 64 kbps
+                    Join synced lecture under 64 kbps
                   </div>
                 </div>
               </div>
@@ -332,7 +354,7 @@ export default function HomePage() {
                         display: "flex",
                         justifyContent: "space-between",
                         alignItems: "center",
-                        marginBottom: "0.35rem",
+                        marginBottom: "0.3rem",
                       }}
                     >
                       <label
@@ -344,12 +366,12 @@ export default function HomePage() {
                       </label>
                       <span
                         style={{
-                          fontSize: "0.75rem",
+                          fontSize: "0.74rem",
                           color: "var(--text-muted)",
                         }}
                       >
-                        (Demo:{" "}
-                        {role === "teacher" ? "teacher123" : "student123"})
+                        Demo:{" "}
+                        {role === "teacher" ? "teacher123" : "student123"}
                       </span>
                     </div>
                     <input
@@ -369,14 +391,21 @@ export default function HomePage() {
                     className="btn"
                     style={{
                       width: "100%",
-                      padding: "0.75rem",
-                      fontSize: "1.05rem",
-                      marginTop: "0.5rem",
+                      padding: "0.7rem",
+                      fontSize: "0.96rem",
+                      marginTop: "0.35rem",
                     }}
                   >
-                    {role === "teacher"
-                      ? "👨‍🏫 Sign In & Open Teacher Workspace"
-                      : "🧑‍🎓 Sign In & Open Student Viewer"}
+                    {role === "teacher" ? (
+                      <Presentation size={17} />
+                    ) : (
+                      <GraduationCap size={17} />
+                    )}
+                    <span>
+                      {role === "teacher"
+                        ? "Sign In & Start Session"
+                        : "Sign In & Join Session"}
+                    </span>
                   </button>
                 </form>
               ) : (
@@ -419,7 +448,7 @@ export default function HomePage() {
                       type="password"
                       id="signup-password"
                       className="form-input"
-                      placeholder="At least 4 characters"
+                      placeholder="At least 6 characters"
                       value={signupPassword}
                       onChange={(e) => setSignupPassword(e.target.value)}
                       autoComplete="new-password"
@@ -428,7 +457,7 @@ export default function HomePage() {
 
                   <div className="form-group">
                     <label className="form-label" htmlFor="signup-room">
-                      Lecture Room Code
+                      Room Code
                     </label>
                     <input
                       type="text"
@@ -443,13 +472,13 @@ export default function HomePage() {
                   {role === "teacher" && (
                     <div className="form-group">
                       <label className="form-label" htmlFor="signup-subject">
-                        Subject / Course Name (Optional)
+                        Subject / Course (Optional)
                       </label>
                       <input
                         type="text"
                         id="signup-subject"
                         className="form-input"
-                        placeholder="e.g. Introduction to Computer Science"
+                        placeholder="e.g. Computer Networks"
                         value={signupSubject}
                         onChange={(e) => setSignupSubject(e.target.value)}
                       />
@@ -461,14 +490,17 @@ export default function HomePage() {
                     className="btn"
                     style={{
                       width: "100%",
-                      padding: "0.75rem",
-                      fontSize: "1.05rem",
-                      marginTop: "0.5rem",
+                      padding: "0.7rem",
+                      fontSize: "0.96rem",
+                      marginTop: "0.35rem",
                     }}
                   >
-                    {role === "teacher"
-                      ? "👨‍🏫 Create Teacher Account & Launch"
-                      : "🧑‍🎓 Create Student Account & Launch"}
+                    <UserPlus size={17} />
+                    <span>
+                      {role === "teacher"
+                        ? "Create Host Account & Launch"
+                        : "Create Student Account & Join"}
+                    </span>
                   </button>
                 </form>
               )}
@@ -476,18 +508,22 @@ export default function HomePage() {
               <div className="quick-demo-box">
                 <div
                   style={{
-                    fontSize: "0.8rem",
+                    fontSize: "0.78rem",
                     color: "var(--text-muted)",
-                    marginBottom: "0.65rem",
+                    marginBottom: "0.55rem",
                     fontWeight: 500,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.35rem",
                   }}
                 >
-                  ⚡ Quick Demo Logins (Instant Test)
+                  <Zap size={14} style={{ color: "var(--accent-amber)" }} />
+                  <span>Quick Demo Access</span>
                 </div>
                 <div
                   style={{
                     display: "flex",
-                    gap: "0.75rem",
+                    gap: "0.6rem",
                     justifyContent: "center",
                     flexWrap: "wrap",
                   }}
@@ -497,14 +533,16 @@ export default function HomePage() {
                     className="btn-quick"
                     onClick={() => handleQuickDemo("teacher")}
                   >
-                    👨‍🏫 Sign In as Demo Teacher
+                    <Presentation size={15} />
+                    <span>Demo Teacher</span>
                   </button>
                   <button
                     type="button"
                     className="btn-quick"
                     onClick={() => handleQuickDemo("student")}
                   >
-                    🧑‍🎓 Sign In as Demo Student
+                    <GraduationCap size={15} />
+                    <span>Demo Student</span>
                   </button>
                 </div>
               </div>
@@ -515,54 +553,65 @@ export default function HomePage() {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-            gap: "1rem",
-            marginTop: "1rem",
+            gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))",
+            gap: "0.9rem",
           }}
         >
-          <div className="card">
+          <div className="card" style={{ marginBottom: 0 }}>
             <h3
               style={{
                 color: "var(--accent-cyan)",
-                marginBottom: "0.5rem",
-                fontSize: "1.05rem",
+                marginBottom: "0.35rem",
+                fontSize: "0.95rem",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.45rem",
               }}
             >
-              ⚡ 64 kbps Strict Budget
+              <Zap size={16} />
+              <span>64 kbps Strict Budget</span>
             </h3>
-            <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-              Prioritized bandwidth governor: Audio (P0) &gt; Control (P1) &gt;
-              Vector Ink (P2) &gt; Slides (P3).
+            <p style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
+              Prioritized governor: Audio (P0) &gt; Control (P1) &gt; Vector Ink
+              (P2) &gt; Slides (P3).
             </p>
           </div>
-          <div className="card">
+          <div className="card" style={{ marginBottom: 0 }}>
             <h3
               style={{
                 color: "var(--accent-cyan)",
-                marginBottom: "0.5rem",
-                fontSize: "1.05rem",
+                marginBottom: "0.35rem",
+                fontSize: "0.95rem",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.45rem",
               }}
             >
-              ⏱️ &lt; 300 ms Audio-Ink Drift
+              <Clock size={16} />
+              <span>&lt; 300 ms Audio-Ink Drift</span>
             </h3>
-            <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-              Audio serves as master clock. Vector strokes and slides schedule
-              against audio playback with a 250 ms playout buffer.
+            <p style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
+              Audio acts as master clock with a 250 ms playout buffer for
+              jitter-free sync.
             </p>
           </div>
-          <div className="card">
+          <div className="card" style={{ marginBottom: 0 }}>
             <h3
               style={{
                 color: "var(--accent-cyan)",
-                marginBottom: "0.5rem",
-                fontSize: "1.05rem",
+                marginBottom: "0.35rem",
+                fontSize: "0.95rem",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.45rem",
               }}
             >
-              🔄 &lt; 5s Late Join Recovery
+              <RefreshCw size={16} />
+              <span>&lt; 5s Late Join Recovery</span>
             </h3>
-            <p style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-              Late joining students receive a fast rolling snapshot containing
-              current slide and ink without downloading entire lecture history.
+            <p style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
+              Late joiners receive active slide + strokes immediately without
+              full history replay.
             </p>
           </div>
         </div>
