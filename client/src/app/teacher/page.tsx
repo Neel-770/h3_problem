@@ -132,6 +132,7 @@ export default function TeacherPage() {
   const [micState, setMicState] = useState<"off" | "live" | "muted">("off");
   const [showLogs, setShowLogs] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [metrics, setMetrics] = useState<TelemetryMetrics>({
     audioKbps: 0,
@@ -205,8 +206,12 @@ export default function TeacherPage() {
       const ctx = canvas?.getContext("2d");
       if (!canvas || !ctx) return;
 
+      const mime =
+        webpBytes[0] === 0x89 && webpBytes[1] === 0x50
+          ? "image/png"
+          : "image/webp";
       const blob = new Blob([webpBytes as unknown as BlobPart], {
-        type: "image/webp",
+        type: mime,
       });
       const url = URL.createObjectURL(blob);
       const img = new Image();
@@ -395,16 +400,36 @@ export default function TeacherPage() {
     ],
   );
 
-  // Sync fullscreen state when user presses Esc or toggles fullscreen
+  // Sync fullscreen state & keyboard slide/fullscreen shortcuts
   useEffect(() => {
     const onFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "ArrowRight" || e.key === "PageDown") {
+        e.preventDefault();
+        activateSlide(currentSlideIndexRef.current + 1);
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+        e.preventDefault();
+        activateSlide(currentSlideIndexRef.current - 1);
+      } else if (e.key === "f" || e.key === "F") {
+        e.preventDefault();
+        const el = stageContainerRef.current;
+        if (!el) return;
+        if (!document.fullscreenElement)
+          void el.requestFullscreen().catch(() => {});
+        else void document.exitFullscreen().catch(() => {});
+      }
+    };
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, []);
+  }, [activateSlide]);
 
   // Mount-once initialization
   useEffect(() => {
@@ -632,11 +657,8 @@ export default function TeacherPage() {
     debouncedSaveSession();
   };
 
-  const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    const fileList = Array.from(files);
-    e.target.value = "";
+  const ingestSlideFiles = async (fileList: File[]) => {
+    if (fileList.length === 0) return;
 
     const now = Math.round(performance.now() - lectureStartTimeRef.current);
     clientRef.current?.send(EventType.CLEAR, now, encodeClear({ scope: 1 }));
@@ -644,21 +666,34 @@ export default function TeacherPage() {
     slidesRef.current = [];
     slideStrokesRef.current.clear();
     transmittedQualitiesRef.current.clear();
+    setUploadProgress(`Loading ${fileList.length} file(s)...`);
     logActivity(
       "SLIDE",
       `Processing ${fileList.length} presentation file(s)...`,
     );
 
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i];
-      if (file.type === "application/pdf") {
-        const pdfSlides = await processPdfFile(file);
-        slidesRef.current.push(...pdfSlides);
-      } else {
-        const imgSlide = await processImageFile(file, slidesRef.current.length);
-        slidesRef.current.push(imgSlide);
+    try {
+      for (let i = 0; i < fileList.length; i++) {
+        const file = fileList[i];
+        if (file.type === "application/pdf") {
+          const pdfSlides = await processPdfFile(file, (cur, total) => {
+            setUploadProgress(`Rendering PDF ${cur}/${total}...`);
+          });
+          slidesRef.current.push(...pdfSlides);
+        } else if (file.type.startsWith("image/")) {
+          setUploadProgress(`Processing image ${i + 1}/${fileList.length}...`);
+          const imgSlide = await processImageFile(
+            file,
+            slidesRef.current.length,
+          );
+          slidesRef.current.push(imgSlide);
+        }
       }
+    } finally {
+      setUploadProgress(null);
     }
+
+    if (slidesRef.current.length === 0) return;
 
     logActivity(
       "SLIDE",
@@ -684,6 +719,14 @@ export default function TeacherPage() {
       slideStrokes: [],
     });
     activateSlide(0);
+  };
+
+  const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const fileList = Array.from(files);
+    e.target.value = "";
+    await ingestSlideFiles(fileList);
   };
 
   const handleResetSlides = async () => {
@@ -973,22 +1016,52 @@ export default function TeacherPage() {
                 <ChevronRight size={14} />
               </button>
 
+              {uploadProgress && (
+                <span
+                  style={{
+                    fontSize: "0.75rem",
+                    color: "var(--accent-cyan)",
+                    fontWeight: 600,
+                    padding: "0 0.35rem",
+                  }}
+                >
+                  {uploadProgress}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => void handleToggleFullscreen()}
                 className="tool-btn"
-                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                title={
+                  isFullscreen
+                    ? "Exit Slides Fullscreen (F)"
+                    : "Slides Fullscreen (F)"
+                }
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "0.25rem",
+                }}
               >
                 {isFullscreen ? (
                   <Minimize2 size={13} />
                 ) : (
                   <Maximize2 size={13} />
                 )}
+                <span>{isFullscreen ? "Exit" : "Fullscreen"}</span>
               </button>
             </div>
           </div>
 
-          <div className="stage-viewport">
+          <div
+            className="stage-viewport"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const dropped = Array.from(e.dataTransfer.files);
+              if (dropped.length > 0) void ingestSlideFiles(dropped);
+            }}
+          >
             <div className="stage-frame">
               <canvas
                 ref={slideCanvasRef}

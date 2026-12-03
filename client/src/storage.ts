@@ -7,20 +7,24 @@ import { SlidePage } from "./slides.js";
 import { ActiveStroke } from "./ink.js";
 
 const DB_NAME = "lowcast_teacher_db";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = "lecture_state";
 const STUDENT_SLIDE_STORE = "student_slides";
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
+      } else if (event.oldVersion < 3) {
+        req.transaction?.objectStore(STORE_NAME).clear();
       }
       if (!db.objectStoreNames.contains(STUDENT_SLIDE_STORE)) {
         db.createObjectStore(STUDENT_SLIDE_STORE);
+      } else if (event.oldVersion < 3) {
+        req.transaction?.objectStore(STUDENT_SLIDE_STORE).clear();
       }
     };
     req.onsuccess = () => resolve(req.result);

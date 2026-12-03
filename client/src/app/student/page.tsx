@@ -499,14 +499,28 @@ export default function StudentPage() {
     [handleSlideChange],
   );
 
-  // Sync fullscreen state when user presses Esc or toggles fullscreen
+  // Sync fullscreen state & 'F' shortcut
   useEffect(() => {
     const onFullscreenChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "f" || e.key === "F") {
+        e.preventDefault();
+        const el = stageContainerRef.current;
+        if (!el) return;
+        if (!document.fullscreenElement)
+          void el.requestFullscreen().catch(() => {});
+        else void document.exitFullscreen().catch(() => {});
+      }
+    };
     document.addEventListener("fullscreenchange", onFullscreenChange);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("fullscreenchange", onFullscreenChange);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, []);
 
@@ -851,8 +865,11 @@ export default function StudentPage() {
 
       {/* Main Presentation Stage + Collapsible Drawer */}
       <main className="meeting-main">
-        <div ref={stageContainerRef} className="stage-container">
-          <div className="stage-viewport">
+        <div ref={stageContainerRef} className="stage-container student-stage">
+          <div
+            className="stage-viewport"
+            onDoubleClick={() => void handleToggleFullscreen()}
+          >
             <div className="stage-frame">
               <canvas
                 ref={slideCanvasRef}

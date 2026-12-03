@@ -133,7 +133,9 @@ header {
   align-items: center;
   justify-content: center;
   gap: 0.45rem;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -272,9 +274,18 @@ header {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
 }
 
+.stage-container:fullscreen .stage-viewport {
+  padding: 0;
+}
+
 .stage-container:fullscreen .stage-frame {
   width: min(100vw, calc((100vh - 56px) * 16 / 9));
   border-radius: 0.25rem;
+}
+
+.stage-container.student-stage:fullscreen .stage-frame {
+  width: min(100vw, calc(100vh * 16 / 9));
+  border-radius: 0;
 }
 
 .stage-overlay-topright {
@@ -431,7 +442,9 @@ header {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
   position: relative;
 }
 
@@ -498,7 +511,9 @@ header {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .tool-btn:hover {
@@ -608,7 +623,9 @@ header {
   cursor: pointer;
   text-align: center;
   user-select: none;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .role-card:hover {

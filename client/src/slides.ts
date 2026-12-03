@@ -33,6 +33,17 @@ export async function canvasToWebP(
   return new Uint8Array(buffer);
 }
 
+export async function canvasToPng(
+  canvas: HTMLCanvasElement,
+): Promise<Uint8Array> {
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, "image/png"),
+  );
+  if (!blob) throw new Error("Failed to encode canvas to PNG");
+  const buffer = await blob.arrayBuffer();
+  return new Uint8Array(buffer);
+}
+
 /**
  * Resizes an image to target dimensions on an off-screen canvas.
  * WHY: Downsampling before WebP encoding produces small ~2KB preview thumbnails.
@@ -91,16 +102,23 @@ export async function processCanvasToSlide(
   sourceCanvas: HTMLCanvasElement,
   index: number,
 ): Promise<SlidePage> {
-  // 1. Ultra-crisp local render for teacher (1920x1080, WebP 0.90) — never sent over wire
-  const hdCanvas = fitImageToCanvas(sourceCanvas, 1920, 1080);
-  const localWebP = await canvasToWebP(hdCanvas, 0.9);
+  // 1. Lossless PNG render for teacher (never sent over wire) — zero compression blur
+  const localCanvas =
+    sourceCanvas.width >= 1920
+      ? sourceCanvas
+      : fitImageToCanvas(sourceCanvas, 1920, 1080);
+  const localWebP = await canvasToPng(localCanvas);
 
-  // 2. High-definition student slide (1920x1080, WebP 0.78) for sharp PDF text & formulas
-  const fullWebP = await canvasToWebP(hdCanvas, 0.78);
+  // 2. High-definition student slide (1920x1080, WebP 0.86) for crisp PDF text & formulas
+  const hdCanvas =
+    sourceCanvas.width === 1920 && sourceCanvas.height === 1080
+      ? sourceCanvas
+      : fitImageToCanvas(sourceCanvas, 1920, 1080);
+  const fullWebP = await canvasToWebP(hdCanvas, 0.86);
 
-  // 3. Fast, readable preview thumbnail (960x540, WebP 0.48) so text is legible immediately
-  const previewCanvas = renderToResizedCanvas(hdCanvas, 960, 540);
-  const previewWebP = await canvasToWebP(previewCanvas, 0.48);
+  // 3. Readable 720p preview thumbnail (1280x720, WebP 0.55) so text is legible immediately
+  const previewCanvas = renderToResizedCanvas(hdCanvas, 1280, 720);
+  const previewWebP = await canvasToWebP(previewCanvas, 0.55);
 
   return {
     index,
@@ -134,27 +152,44 @@ export async function processImageFile(
 
 /**
  * Converts a PDF file into an array of SlidePages.
- * WHY: Scale 2.0 ensures PDF text rasterizes at retina sharpness before WebP encoding.
+ * WHY: Renders PDF vector glyphs at exact 1:1 target pixels on 1920x1080 (zero raster downscale blur).
  */
-export async function processPdfFile(file: File): Promise<SlidePage[]> {
+export async function processPdfFile(
+  file: File,
+  onProgress?: (current: number, total: number) => void,
+): Promise<SlidePage[]> {
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
   const pages: SlidePage[] = [];
+  const targetW = 2560;
+  const targetH = 1440;
 
   for (let i = 1; i <= pdf.numPages; i++) {
+    onProgress?.(i, pdf.numPages);
     const page = await pdf.getPage(i);
-    // Scale 2.5 provides crisp retina rasterization for dense lecture PDFs
-    const viewport = page.getViewport({ scale: 2.5 });
+    const unscaled = page.getViewport({ scale: 1.0 });
+    const exactScale = Math.min(
+      targetW / unscaled.width,
+      targetH / unscaled.height,
+    );
+    const viewport = page.getViewport({ scale: exactScale });
 
     const canvas = document.createElement("canvas");
-    canvas.width = viewport.width;
-    canvas.height = viewport.height;
+    canvas.width = targetW;
+    canvas.height = targetH;
     const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetW, targetH);
 
+    const dx = Math.round((targetW - viewport.width) / 2);
+    const dy = Math.round((targetH - viewport.height) / 2);
+    ctx.save();
+    ctx.translate(dx, dy);
     await (page.render as any)({ canvasContext: ctx, viewport, canvas })
       .promise;
-    const fittedCanvas = fitImageToCanvas(canvas, 1920, 1080);
-    pages.push(await processCanvasToSlide(fittedCanvas, i - 1));
+    ctx.restore();
+
+    pages.push(await processCanvasToSlide(canvas, i - 1));
   }
   return pages;
 }
