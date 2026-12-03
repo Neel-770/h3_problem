@@ -515,12 +515,30 @@ export class AudioPlayoutEngine {
       };
       this.workletNode.connect(this.gainNode);
     }
-    await this.ctx.resume();
-
     if (!this.decoder || this.decoder.state === "closed") {
       this.initDecoder();
     }
     this.enabled = true;
+
+    if (this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => {});
+    }
+  }
+
+  public isContextRunning(): boolean {
+    return this.ctx?.state === "running";
+  }
+
+  public async resumeIfSuspended(): Promise<boolean> {
+    if (!this.ctx) return false;
+    if (this.ctx.state === "suspended") {
+      try {
+        await this.ctx.resume();
+      } catch {
+        return false;
+      }
+    }
+    return this.ctx.state === "running";
   }
 
   public setMuted(muted: boolean): void {

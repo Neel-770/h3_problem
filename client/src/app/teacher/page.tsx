@@ -10,6 +10,24 @@ import {
 } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Radio,
+  Presentation,
+  Upload,
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  Mic,
+  MicOff,
+  Trash2,
+  Highlighter,
+  Eraser,
+  Maximize2,
+  Minimize2,
+  Terminal,
+  PhoneOff,
+  X,
+} from "lucide-react";
+import {
   EventType,
   SlideQuality,
   ToolType,
@@ -61,48 +79,42 @@ const TOOL_OPTIONS = [
     label: "Black",
     tool: ToolType.PEN,
     rgb: { r: 0, g: 0, b: 0 },
-    bg: "#000",
-    fg: "#fff",
+    swatch: "#000000",
   },
   {
     id: "red",
     label: "Red",
     tool: ToolType.PEN,
     rgb: { r: 239, g: 68, b: 68 },
-    bg: "#ef4444",
-    fg: "#fff",
+    swatch: "#ef4444",
   },
   {
     id: "blue",
     label: "Blue",
     tool: ToolType.PEN,
     rgb: { r: 59, g: 130, b: 246 },
-    bg: "#3b82f6",
-    fg: "#fff",
+    swatch: "#3b82f6",
   },
   {
     id: "green",
     label: "Green",
     tool: ToolType.PEN,
     rgb: { r: 16, g: 185, b: 129 },
-    bg: "#10b981",
-    fg: "#fff",
+    swatch: "#10b981",
   },
   {
     id: "highlight",
     label: "Highlight",
     tool: ToolType.HIGHLIGHTER,
     rgb: { r: 245, g: 158, b: 11 },
-    bg: "#f59e0b",
-    fg: "#000",
+    swatch: "#f59e0b",
   },
   {
     id: "eraser",
     label: "Eraser",
     tool: ToolType.ERASER,
     rgb: { r: 0, g: 0, b: 0 },
-    bg: "#64748b",
-    fg: "#fff",
+    swatch: "#64748b",
   },
 ] as const;
 
@@ -118,6 +130,8 @@ export default function TeacherPage() {
   const [activeToolId, setActiveToolId] = useState<string>("black");
   const [strokeWidth, setStrokeWidth] = useState(4);
   const [micState, setMicState] = useState<"off" | "live" | "muted">("off");
+  const [showLogs, setShowLogs] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [metrics, setMetrics] = useState<TelemetryMetrics>({
     audioKbps: 0,
@@ -132,7 +146,8 @@ export default function TeacherPage() {
     reconnectCount: 0,
   });
 
-  // DOM & engine refs (kept outside React render loop for 60fps canvas/audio performance)
+  // DOM & engine refs
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const slideCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const clientRef = useRef<NetworkClient | null>(null);
@@ -380,7 +395,18 @@ export default function TeacherPage() {
     ],
   );
 
-  // Mount-once initialization for WebSocket, AudioCapturer, blank canvas, and IndexedDB restore
+  // Sync fullscreen state when user presses Esc or toggles fullscreen
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
+  }, []);
+
+  // Mount-once initialization
   useEffect(() => {
     lectureStartTimeRef.current = performance.now();
 
@@ -401,7 +427,7 @@ export default function TeacherPage() {
       slideCtx.font = "24px sans-serif";
       slideCtx.textAlign = "center";
       slideCtx.fillText(
-        'No Slides Loaded — Use "Upload Slides" or Draw Below',
+        "Whiteboard Ready — Upload Slides or Draw Here",
         slideCanvas.width / 2,
         slideCanvas.height / 2,
       );
@@ -676,7 +702,7 @@ export default function TeacherPage() {
       slideCtx.font = "24px sans-serif";
       slideCtx.textAlign = "center";
       slideCtx.fillText(
-        'Whiteboard Mode — Use "Upload Slides" or Draw Below',
+        "Whiteboard Mode — Upload Slides or Draw Here",
         slideCanvas.width / 2,
         slideCanvas.height / 2,
       );
@@ -774,205 +800,97 @@ export default function TeacherPage() {
     }
   };
 
+  const handleToggleFullscreen = async () => {
+    const el = stageContainerRef.current;
+    if (!el) return;
+    try {
+      if (!document.fullscreenElement) {
+        await el.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen rejection if browser blocks it
+    }
+  };
+
   return (
-    <>
-      <header>
-        <div className="logo">👨‍🏫 LowCast Teacher Console</div>
-        <div
-          style={{
-            display: "flex",
-            gap: "0.75rem",
-            alignItems: "center",
-            flexWrap: "wrap",
-          }}
-        >
-          <span
-            className="badge"
-            style={{
-              background: "rgba(59, 130, 246, 0.2)",
-              color: "#60a5fa",
-              border: "1px solid #3b82f6",
-            }}
-          >
-            👨‍🏫 {userName}
-          </span>
-          <span
-            className="badge"
-            style={{
-              background: "rgba(148, 163, 184, 0.15)",
-              color: "#cbd5e1",
-              border: "1px solid #475569",
-            }}
-          >
-            Room: {roomCode}
-          </span>
+    <div className="meeting-shell">
+      {/* Top Studio Header */}
+      <header className="meeting-topbar">
+        <div className="meeting-topbar-group">
+          <div className="logo">
+            <span className="logo-icon">
+              <Radio size={18} strokeWidth={2.2} />
+            </span>
+            <span>LowCast Studio</span>
+          </div>
+          <span className="badge badge-neutral">Room: {roomCode}</span>
           <span
             className={`badge ${connected ? "badge-connected" : "badge-disconnected"}`}
           >
-            {connected ? "Connected (Teacher)" : "Disconnected"}
+            <span className="status-dot" />
+            {connected ? "Live" : "Reconnecting"}
           </span>
-          <button
-            onClick={() => void signOut().then(() => router.push("/"))}
-            className="btn btn-secondary"
-            style={{
-              padding: "0.25rem 0.65rem",
-              fontSize: "0.8rem",
-              cursor: "pointer",
-            }}
-          >
-            🚪 Sign Out
-          </button>
+        </div>
+
+        <div className="telemetry-strip">
+          <div className="telemetry-item">
+            <span className="telemetry-label">Total:</span>
+            <span className="telemetry-value">
+              {metrics.totalKbps.toFixed(1)}/{capKbps} kbps
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Audio:</span>
+            <span className="telemetry-value" style={{ color: "#34d399" }}>
+              {metrics.audioKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Ink:</span>
+            <span className="telemetry-value">
+              {metrics.inkKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Slides:</span>
+            <span className="telemetry-value">
+              {metrics.slidesKbps.toFixed(1)}
+            </span>
+          </div>
+          <div className="telemetry-item">
+            <span className="telemetry-label">Slide:</span>
+            <span className="telemetry-value">{slideText}</span>
+          </div>
+        </div>
+
+        <div className="meeting-topbar-group">
+          <span className="badge badge-role">
+            <Presentation size={13} />
+            {userName}
+          </span>
         </div>
       </header>
 
-      <div className="telemetry-bar">
-        <div className="telemetry-item">
-          <span className="telemetry-label">Audio Bitrate:</span>
-          <span className="telemetry-value" style={{ color: "#34d399" }}>
-            {metrics.audioKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Ink Bitrate:</span>
-          <span className="telemetry-value">
-            {metrics.inkKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Slide Bitrate:</span>
-          <span className="telemetry-value">
-            {metrics.slidesKbps.toFixed(2)} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Total Bandwidth:</span>
-          <span className="telemetry-value">
-            {metrics.totalKbps.toFixed(2)} kbps
-          </span>
-          <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
-            / {capKbps} kbps
-          </span>
-        </div>
-        <div className="telemetry-item">
-          <span className="telemetry-label">Active Slide:</span>
-          <span className="telemetry-value">{slideText}</span>
-        </div>
-      </div>
-
-      <main className="container">
-        <div
-          className="card"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: "1rem",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              gap: "0.5rem",
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
-            <label
-              className="btn"
+      {/* Main Stage + Optional Dispatch Drawer */}
+      <main className="meeting-main">
+        <div ref={stageContainerRef} className="stage-container">
+          {/* Compact Annotation & Slide Bar (kept inside fullscreen container) */}
+          <div className="teacher-toolbar">
+            <div
               style={{
-                cursor: "pointer",
-                display: "inline-flex",
+                display: "flex",
+                gap: "0.35rem",
+                flexWrap: "wrap",
                 alignItems: "center",
-                gap: "0.4rem",
               }}
             >
-              📁 Upload Slides (PNG/PDF)
-              <input
-                type="file"
-                accept="image/png,image/jpeg,application/pdf"
-                multiple
-                onChange={(e) => void handleFilesSelected(e)}
-                style={{ display: "none" }}
-              />
-            </label>
-            <button
-              onClick={() => activateSlide(currentSlideIndexRef.current - 1)}
-              className="btn btn-secondary"
-            >
-              ◀ Prev
-            </button>
-            <span
-              style={{ fontWeight: 600, minWidth: "60px", textAlign: "center" }}
-            >
-              {slideText}
-            </span>
-            <button
-              onClick={() => activateSlide(currentSlideIndexRef.current + 1)}
-              className="btn btn-secondary"
-            >
-              Next ▶
-            </button>
-            <button
-              onClick={() => void handleResetSlides()}
-              className="btn btn-secondary"
-              style={{ background: "#334155" }}
-              title="Remove loaded presentation and reset to blank whiteboard"
-            >
-              🔄 Reset Slides
-            </button>
-            <button
-              onClick={() => void handleToggleMic()}
-              className="btn btn-secondary"
-              style={{
-                background:
-                  micState === "live"
-                    ? "#15803d"
-                    : micState === "muted"
-                      ? "#b45309"
-                      : "#0f766e",
-              }}
-              title="Start or mute 24 kbps Opus microphone stream"
-            >
-              {micState === "live"
-                ? "🎤 Live Mic (Mute)"
-                : micState === "muted"
-                  ? "🔇 Muted (Unmute)"
-                  : "🎤 Start Mic"}
-            </button>
-            <select
-              value={String(capKbps)}
-              onChange={(e) =>
-                void handleBandwidthChange(e.target.value === "32" ? 32 : 64)
-              }
-              style={{
-                background: "var(--bg-card)",
-                color: "white",
-                border: "1px solid var(--border-color)",
-                padding: "0.4rem",
-                borderRadius: "0.25rem",
-              }}
-              title="Switch bandwidth governor ceiling"
-            >
-              <option value="64">Cap: 64 kbps</option>
-              <option value="32">Cap: 32 kbps (Degraded)</option>
-            </select>
-          </div>
-
-          <div
-            style={{
-              display: "flex",
-              gap: "0.5rem",
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ display: "flex", gap: "0.25rem", flexWrap: "wrap" }}>
               {TOOL_OPTIONS.map((t) => (
                 <button
                   key={t.id}
+                  type="button"
                   className={`tool-btn ${activeToolId === t.id ? "active" : ""}`}
-                  style={{ background: t.bg, color: t.fg }}
                   onClick={() => {
                     setActiveToolId(t.id);
                     toolRef.current = {
@@ -982,109 +900,267 @@ export default function TeacherPage() {
                     };
                   }}
                 >
-                  {t.label}
+                  {t.id === "highlight" ? (
+                    <Highlighter size={13} style={{ color: t.swatch }} />
+                  ) : t.id === "eraser" ? (
+                    <Eraser size={13} />
+                  ) : (
+                    <span
+                      className="color-swatch"
+                      style={{ backgroundColor: t.swatch }}
+                    />
+                  )}
+                  <span>{t.label}</span>
                 </button>
               ))}
+
+              <select
+                value={String(strokeWidth)}
+                onChange={(e) => {
+                  const w = parseInt(e.target.value, 10);
+                  setStrokeWidth(w);
+                  toolRef.current.width = w;
+                }}
+                className="compact-select"
+                aria-label="Stroke width"
+              >
+                <option value="2">2px</option>
+                <option value="4">4px</option>
+                <option value="8">8px</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={handleClearInk}
+                className="tool-btn"
+                style={{
+                  borderColor: "rgba(239, 68, 68, 0.4)",
+                  color: "#fca5a5",
+                }}
+              >
+                <Trash2 size={13} />
+                <span>Clear</span>
+              </button>
             </div>
 
-            <select
-              value={String(strokeWidth)}
-              onChange={(e) => {
-                const w = parseInt(e.target.value, 10);
-                setStrokeWidth(w);
-                toolRef.current.width = w;
-              }}
-              style={{
-                background: "var(--bg-card)",
-                color: "white",
-                border: "1px solid var(--border-color)",
-                padding: "0.4rem",
-                borderRadius: "0.25rem",
-              }}
+            <div
+              style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}
             >
-              <option value="2">Fine (2px)</option>
-              <option value="4">Medium (4px)</option>
-              <option value="8">Bold (8px)</option>
-            </select>
+              <button
+                type="button"
+                onClick={() => activateSlide(currentSlideIndexRef.current - 1)}
+                className="tool-btn"
+                title="Previous slide"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span
+                style={{
+                  fontSize: "0.78rem",
+                  fontWeight: 600,
+                  minWidth: "46px",
+                  textAlign: "center",
+                }}
+              >
+                {slideText}
+              </span>
+              <button
+                type="button"
+                onClick={() => activateSlide(currentSlideIndexRef.current + 1)}
+                className="tool-btn"
+                title="Next slide"
+              >
+                <ChevronRight size={14} />
+              </button>
 
-            <button
-              onClick={handleClearInk}
-              className="btn btn-secondary"
-              style={{ background: "#7f1d1d" }}
-            >
-              🗑️ Clear Ink
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className="tool-btn"
+                title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+              >
+                {isFullscreen ? (
+                  <Minimize2 size={13} />
+                ) : (
+                  <Maximize2 size={13} />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="stage-viewport">
+            <div className="stage-frame">
+              <canvas
+                ref={slideCanvasRef}
+                width={1920}
+                height={1080}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  height: "100%",
+                }}
+              />
+              <canvas
+                ref={inkCanvasRef}
+                width={1920}
+                height={1080}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  width: "100%",
+                  height: "100%",
+                  touchAction: "none",
+                  cursor: "crosshair",
+                }}
+              />
+            </div>
           </div>
         </div>
 
-        <div
-          className="card"
-          style={{ padding: "0.5rem", position: "relative" }}
-        >
-          <div
-            style={{
-              position: "relative",
-              width: "100%",
-              aspectRatio: "16 / 9",
-              background: "#ffffff",
-              borderRadius: "0.375rem",
-              overflow: "hidden",
-            }}
-          >
-            <canvas
-              ref={slideCanvasRef}
-              width={1920}
-              height={1080}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                height: "100%",
-              }}
-            />
-            <canvas
-              ref={inkCanvasRef}
-              width={1920}
-              height={1080}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              onPointerCancel={handlePointerUp}
-              style={{
-                position: "absolute",
-                top: 0,
-                left: 0,
-                width: "100%",
-                height: "100%",
-                touchAction: "none",
-                cursor: "crosshair",
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="card">
-          <h4
-            style={{
-              fontSize: "0.9rem",
-              color: "var(--text-muted)",
-              marginBottom: "0.5rem",
-            }}
-          >
-            Teacher Dispatch Log:
-          </h4>
-          <div className="log-box">
-            {logs.map((item) => (
-              <div key={item.id} className="log-entry">
-                <span className="log-time">[{item.time}]</span>
-                <span className="log-type">{item.type}</span>
-                <span className="log-info">{item.detail}</span>
+        {showLogs && (
+          <aside className="meeting-drawer">
+            <div className="drawer-header">
+              <div
+                style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}
+              >
+                <Terminal size={15} style={{ color: "var(--accent-cyan)" }} />
+                <span>Dispatch Log</span>
               </div>
-            ))}
-          </div>
-        </div>
+              <button
+                type="button"
+                className="icon-close-btn"
+                onClick={() => setShowLogs(false)}
+                aria-label="Close dispatch log"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="drawer-body">
+              <div className="log-box">
+                {logs.map((item) => (
+                  <div key={item.id} className="log-entry">
+                    <span className="log-time">[{item.time}]</span>
+                    <span className="log-type">{item.type}</span>
+                    <span className="log-info">{item.detail}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+        )}
       </main>
-    </>
+
+      {/* Bottom Meeting Control Dock */}
+      <footer className="meeting-dock">
+        <div className="dock-group">
+          <label className="dock-btn" style={{ cursor: "pointer" }}>
+            <Upload size={15} />
+            <span>Upload Slides</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,application/pdf"
+              multiple
+              onChange={(e) => void handleFilesSelected(e)}
+              style={{ display: "none" }}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() => void handleResetSlides()}
+            className="dock-btn"
+            title="Reset slides to blank whiteboard"
+          >
+            <RotateCcw size={15} />
+            <span>Reset</span>
+          </button>
+        </div>
+
+        <div className="dock-group">
+          <button
+            type="button"
+            onClick={() => void handleToggleMic()}
+            className={`dock-btn ${
+              micState === "live"
+                ? "dock-btn-live"
+                : micState === "muted"
+                  ? "dock-btn-warn"
+                  : ""
+            }`}
+            title="Start or mute Opus microphone stream"
+          >
+            {micState === "muted" ? <MicOff size={16} /> : <Mic size={16} />}
+            <span>
+              {micState === "live"
+                ? "Mic Live"
+                : micState === "muted"
+                  ? "Mic Muted"
+                  : "Start Mic"}
+            </span>
+          </button>
+
+          <select
+            value={String(capKbps)}
+            onChange={(e) =>
+              void handleBandwidthChange(e.target.value === "32" ? 32 : 64)
+            }
+            className="compact-select"
+            title="Switch bandwidth governor ceiling"
+            style={{ borderRadius: "9999px", padding: "0.46rem 0.75rem" }}
+          >
+            <option value="64">Cap: 64 kbps</option>
+            <option value="32">Cap: 32 kbps</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setShowLogs((v) => !v)}
+            className={`dock-btn ${showLogs ? "dock-btn-active" : ""}`}
+            title="Toggle Dispatch Log"
+          >
+            <Terminal size={16} />
+            <span>Logs</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleFullscreen()}
+            className={`dock-btn ${isFullscreen ? "dock-btn-active" : ""}`}
+            title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+          >
+            {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+            <span>{isFullscreen ? "Exit" : "Fullscreen"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void signOut().then(() => router.push("/"))}
+            className="dock-btn dock-btn-danger"
+            title="End Session"
+          >
+            <PhoneOff size={16} />
+            <span>Leave</span>
+          </button>
+        </div>
+
+        <div className="dock-group dock-hide-mobile">
+          <span
+            style={{
+              fontSize: "0.78rem",
+              color: "var(--text-muted)",
+              fontFamily: "ui-monospace, monospace",
+            }}
+          >
+            {roomCode} · {capKbps} kbps cap
+          </span>
+        </div>
+      </footer>
+    </div>
   );
 }
