@@ -124,8 +124,10 @@ wss.on("connection", (ws, req) => {
   const role = roleParam === "teacher" ? "teacher" : "student";
   const roomCode = url.searchParams.get("room") || "room-101";
   const token = url.searchParams.get("token") || undefined;
+  const name = url.searchParams.get("name") || undefined;
+  const uid = url.searchParams.get("uid") || undefined;
 
-  relay.registerClient(ws, { role, roomCode, token });
+  relay.registerClient(ws, { role, roomCode, token, name, uid });
 });
 
 // Periodic heartbeat to maintain connection and clock baseline

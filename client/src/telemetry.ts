@@ -29,6 +29,7 @@ export class TelemetryTracker {
   public recordFrame(type: EventType, byteCount: number, seq?: number): void {
     switch (type) {
       case EventType.AUDIO_CHUNK:
+      case EventType.STUDENT_AUDIO:
         this.audioBytes += byteCount;
         break;
       case EventType.STROKE_START:

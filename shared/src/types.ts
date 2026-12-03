@@ -18,6 +18,11 @@ export enum EventType {
   SLIDE_DATA = 0x0b,
   CAPTION = 0x0c,
   AI_RECAP = 0x0d,
+  STUDENT_AUDIO = 0x0e,
+  HAND_RAISE = 0x0f,
+  MODERATION = 0x10,
+  ROSTER_UPDATE = 0x11,
+  STUDENT_STATUS = 0x12,
 }
 
 /** Slide image quality level (1 byte uint8) */
@@ -139,6 +144,66 @@ export interface JoinPayload {
   role: "student" | "teacher";
   clientVersion: number;
   roomCode?: string;
+  displayName?: string;
+  clientId?: string;
+}
+
+/** STUDENT_AUDIO payload: speaker-tagged Opus frame (<= 16 kbps) */
+export interface StudentAudioPayload {
+  codecId: number;
+  durationMs: number;
+  speakerId: string;
+  data: Uint8Array;
+}
+
+/** HAND_RAISE payload: 1 byte */
+export interface HandRaisePayload {
+  raised: boolean;
+}
+
+/** Moderation action sent by teacher to relay server */
+export enum ModerationAction {
+  ALLOW_MIC_ONE = 0,
+  ALLOW_MIC_ALL = 1,
+  KICK_STUDENT = 2,
+  ALLOW_STUDENT = 3,
+  SET_ADMISSION_MODE = 4,
+}
+
+export interface ModerationPayload {
+  action: ModerationAction;
+  targetId: string;
+  enabled: boolean;
+}
+
+export interface ParticipantInfo {
+  id: string;
+  name: string;
+  micAllowed: boolean;
+  handRaised: boolean;
+  admitted: boolean;
+  speaking: boolean;
+  kicked: boolean;
+}
+
+/** ROSTER_UPDATE payload sent by server to teacher */
+export interface RosterUpdatePayload {
+  allowAllMics: boolean;
+  requireApproval: boolean;
+  activeSpeakerId: string;
+  participants: ParticipantInfo[];
+}
+
+/** STUDENT_STATUS payload sent by server to individual student */
+export interface StudentStatusPayload {
+  yourId: string;
+  admitted: boolean;
+  kicked: boolean;
+  micAllowed: boolean;
+  allowAllMics: boolean;
+  handRaised: boolean;
+  activeSpeakerId: string;
+  activeSpeakerName: string;
 }
 
 /** Telemetry metrics reported and rendered on UI */

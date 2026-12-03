@@ -2,18 +2,28 @@
  * Real-time WebSocket relay for LowCast.
  * Receives teacher binary frames, stamps sequence numbers,
  * isolates rooms, enforces per-student 64k/32k priority token-bucket pacing,
+ * manages classroom moderation (mic permissions, floor control, kick/allow),
  * and fans out frames to connected students.
  */
 import { WebSocket } from "ws";
 import {
   EventType,
+  AUDIO_CODEC_SILENT,
   ActiveConfig,
   DEFAULT_CONFIG,
   LOW_BANDWIDTH_32K_CONFIG,
+  ModerationAction,
+  ParticipantInfo,
   updateActiveConfig,
   packFrame,
   unpackHeader,
   decodeJoin,
+  decodeHandRaise,
+  decodeModeration,
+  decodeStudentAudio,
+  encodeStudentAudio,
+  encodeRosterUpdate,
+  encodeStudentStatus,
 } from "@lowcast/shared";
 import { LectureStore } from "./state.js";
 import { BandwidthGovernor } from "./governor.js";
@@ -29,6 +39,8 @@ export interface ClientConnectOptions {
   role: "teacher" | "student";
   roomCode: string;
   token?: string;
+  name?: string;
+  uid?: string;
 }
 
 interface ClientSession {
@@ -37,6 +49,11 @@ interface ClientSession {
   roomCode: string;
   userId?: string;
   id: string;
+  clientKey: string;
+  name: string;
+  handRaised: boolean;
+  admitted: boolean;
+  kicked: boolean;
   bytesSent: number;
   lastBytesSent: number;
   measuredKbps: number;
@@ -63,7 +80,7 @@ export class RelayServer {
       this.fanoutToStudents(roomCode, frame, type);
     });
 
-    // Recalculate real-time per-client bandwidth every 1 second
+    // Recalculate real-time per-client bandwidth and expire stale student speaker locks every 1s
     setInterval(() => {
       this.calculateThroughput();
     }, 1000);
@@ -126,6 +143,7 @@ export class RelayServer {
 
       if (
         client.role === "student" &&
+        client.admitted &&
         (client.ws.bufferedAmount > 24_576 ||
           (client.governor?.getQueuedBytes() ?? 0) > 16_384)
       ) {
@@ -161,6 +179,19 @@ export class RelayServer {
         }
       }
     }
+
+    // Release active student speaker floor if silent/disconnected > 1.8s
+    for (const [roomCode, store] of this.stores.entries()) {
+      if (
+        store.activeSpeaker &&
+        now - store.activeSpeaker.lastVoiceAt > 1800
+      ) {
+        store.activeSpeaker = null;
+        this.broadcastStudentStatuses(roomCode);
+        this.sendRosterToTeachers(roomCode);
+      }
+    }
+
     this.lastStatsCalcTime = now;
   }
 
@@ -170,8 +201,15 @@ export class RelayServer {
   public getStats() {
     const clients = Array.from(this.clients).map((c) => ({
       id: c.id,
+      clientKey: c.clientKey,
+      name: c.name,
       role: c.role,
       roomCode: c.roomCode,
+      admitted: c.admitted,
+      micAllowed:
+        c.role === "student"
+          ? this.getStore(c.roomCode).isMicAllowed(c.clientKey)
+          : true,
       totalBytesSent: c.bytesSent,
       liveKbps: c.measuredKbps,
       queuedBytes: c.governor?.getQueuedBytes() ?? 0,
@@ -205,11 +243,19 @@ export class RelayServer {
     ws: WebSocket,
     opts: ClientConnectOptions,
   ): ClientSession {
+    const id = Math.random().toString(36).slice(2, 9);
     const session: ClientSession = {
       ws,
       role: opts.role,
       roomCode: opts.roomCode || "room-101",
-      id: Math.random().toString(36).slice(2, 9),
+      id,
+      clientKey: opts.uid || id,
+      name:
+        opts.name?.trim() ||
+        (opts.role === "teacher" ? "Host" : `Student-${id.slice(0, 4)}`),
+      handRaised: false,
+      admitted: opts.role === "teacher",
+      kicked: false,
       bytesSent: 0,
       lastBytesSent: 0,
       measuredKbps: 0,
@@ -218,8 +264,9 @@ export class RelayServer {
     this.clients.add(session);
 
     if (session.role === "student") {
-      this.attachGovernor(session);
-      this.deliverCatchup(session);
+      this.evaluateStudentAccess(session);
+    } else {
+      this.sendRosterToTeacher(session);
     }
 
     // Verify Supabase JWT asynchronously if supplied
@@ -227,18 +274,19 @@ export class RelayServer {
       verifySupabaseToken(opts.token).then((verified) => {
         if (!verified || ws.readyState !== WebSocket.OPEN) return;
         session.userId = verified.id;
+        session.clientKey = verified.id;
         session.role = verified.role;
         if (verified.roomCode && !opts.roomCode) {
           session.roomCode = verified.roomCode;
         }
         if (session.role === "teacher") {
+          session.admitted = true;
+          session.kicked = false;
           session.governor?.clear();
           session.governor = undefined;
+          this.sendRosterToTeacher(session);
         } else {
-          this.attachGovernor(session);
-          if (!session.catchupDone) {
-            this.deliverCatchup(session);
-          }
+          this.evaluateStudentAccess(session);
         }
       });
     }
@@ -250,6 +298,14 @@ export class RelayServer {
     ws.on("close", () => {
       session.governor?.clear();
       this.clients.delete(session);
+      const store = this.stores.get(session.roomCode);
+      if (store?.activeSpeaker?.key === session.clientKey) {
+        store.activeSpeaker = null;
+        this.broadcastStudentStatuses(session.roomCode);
+      }
+      if (session.role === "student") {
+        this.sendRosterToTeachers(session.roomCode);
+      }
     });
 
     ws.on("error", (err) => {
@@ -259,12 +315,158 @@ export class RelayServer {
     return session;
   }
 
+  private evaluateStudentAccess(session: ClientSession): void {
+    if (session.role !== "student") return;
+    const store = this.getStore(session.roomCode);
+
+    if (store.isKicked(session.clientKey)) {
+      session.kicked = true;
+      session.admitted = false;
+      session.governor?.clear();
+      this.sendStudentStatus(session);
+      this.sendRosterToTeachers(session.roomCode);
+      setTimeout(() => {
+        if (session.ws.readyState === WebSocket.OPEN) {
+          session.ws.close(4003, "Removed by host");
+        }
+      }, 200);
+      return;
+    }
+
+    session.kicked = false;
+    session.admitted = store.isAdmitted(session.clientKey);
+    this.attachGovernor(session);
+    this.sendStudentStatus(session);
+
+    if (session.admitted && !session.catchupDone) {
+      this.deliverCatchup(session);
+    }
+    this.sendRosterToTeachers(session.roomCode);
+  }
+
+  private sendStudentStatus(session: ClientSession): void {
+    if (
+      session.role !== "student" ||
+      session.ws.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+    const store = this.getStore(session.roomCode);
+    const payload = encodeStudentStatus({
+      yourId: session.clientKey,
+      admitted: session.admitted,
+      kicked: session.kicked,
+      micAllowed: store.isMicAllowed(session.clientKey),
+      allowAllMics: store.allowAllMics,
+      handRaised: session.handRaised,
+      activeSpeakerId: store.activeSpeaker?.key ?? "",
+      activeSpeakerName: store.activeSpeaker?.name ?? "",
+    });
+    const frame = packFrame(
+      EventType.STUDENT_STATUS,
+      0,
+      Date.now() - this.lectureStartTime,
+      payload,
+    );
+    if (session.governor && session.admitted && !session.kicked) {
+      session.governor.enqueue(EventType.STUDENT_STATUS, frame);
+    } else {
+      session.ws.send(frame, { binary: true });
+      session.bytesSent += frame.byteLength;
+    }
+  }
+
+  private broadcastStudentStatuses(roomCode: string): void {
+    for (const client of this.clients) {
+      if (
+        client.role === "student" &&
+        client.roomCode === roomCode &&
+        client.ws.readyState === WebSocket.OPEN
+      ) {
+        this.sendStudentStatus(client);
+      }
+    }
+  }
+
+  private buildRosterFrame(roomCode: string): Uint8Array {
+    const store = this.getStore(roomCode);
+    const byKey = new Map<string, ParticipantInfo>();
+
+    for (const client of this.clients) {
+      if (client.role !== "student" || client.roomCode !== roomCode) continue;
+      byKey.set(client.clientKey, {
+        id: client.clientKey,
+        name: client.name,
+        micAllowed: store.isMicAllowed(client.clientKey),
+        handRaised: client.handRaised,
+        admitted: client.admitted,
+        speaking: store.activeSpeaker?.key === client.clientKey,
+        kicked: client.kicked,
+      });
+    }
+
+    for (const [kickedKey, kickedName] of store.kickedUsers.entries()) {
+      if (!byKey.has(kickedKey)) {
+        byKey.set(kickedKey, {
+          id: kickedKey,
+          name: kickedName,
+          micAllowed: false,
+          handRaised: false,
+          admitted: false,
+          speaking: false,
+          kicked: true,
+        });
+      }
+    }
+
+    const payload = encodeRosterUpdate({
+      allowAllMics: store.allowAllMics,
+      requireApproval: store.requireApproval,
+      activeSpeakerId: store.activeSpeaker?.key ?? "",
+      participants: Array.from(byKey.values()),
+    });
+
+    return packFrame(
+      EventType.ROSTER_UPDATE,
+      0,
+      Date.now() - this.lectureStartTime,
+      payload,
+    );
+  }
+
+  private sendRosterToTeacher(session: ClientSession): void {
+    if (
+      session.role !== "teacher" ||
+      session.ws.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
+    const frame = this.buildRosterFrame(session.roomCode);
+    session.ws.send(frame, { binary: true });
+    session.bytesSent += frame.byteLength;
+  }
+
+  private sendRosterToTeachers(roomCode: string): void {
+    const frame = this.buildRosterFrame(roomCode);
+    for (const client of this.clients) {
+      if (
+        client.role === "teacher" &&
+        client.roomCode === roomCode &&
+        client.ws.readyState === WebSocket.OPEN
+      ) {
+        client.ws.send(frame, { binary: true });
+        client.bytesSent += frame.byteLength;
+      }
+    }
+  }
+
   /**
    * Enqueues cached active slide and ink vectors through the student's 64k/32k priority governor.
    * WHY: Live P0 audio automatically preempts P3 catch-up slide chunks under the same hard cap.
    */
   private deliverCatchup(session: ClientSession): void {
-    if (session.catchupDone || session.role !== "student") return;
+    if (session.catchupDone || session.role !== "student" || !session.admitted)
+      return;
     session.catchupDone = true;
     this.attachGovernor(session);
 
@@ -295,7 +497,17 @@ export class RelayServer {
         return;
       }
 
+      if (session.role === "student") {
+        this.handleStudentMessage(session, header.type, header.timestamp, bytes.subarray(9));
+        return;
+      }
+
       if (session.role === "teacher") {
+        if (header.type === EventType.MODERATION) {
+          this.handleModerationCommand(session, bytes.subarray(9));
+          return;
+        }
+
         const store = this.getStore(session.roomCode);
         const { seq } = store.recordAndAssignSequence(bytes);
         this.fanoutToStudents(session.roomCode, bytes, header.type);
@@ -346,8 +558,204 @@ export class RelayServer {
     }
   }
 
+  private handleStudentMessage(
+    session: ClientSession,
+    type: EventType,
+    timestamp: number,
+    payload: Uint8Array,
+  ): void {
+    if (!session.admitted || session.kicked) return;
+    const store = this.getStore(session.roomCode);
+
+    if (type === EventType.HAND_RAISE) {
+      const hr = decodeHandRaise(payload);
+      session.handRaised = hr.raised;
+      this.sendStudentStatus(session);
+      this.sendRosterToTeachers(session.roomCode);
+      return;
+    }
+
+    if (type === EventType.STUDENT_AUDIO) {
+      if (!store.isMicAllowed(session.clientKey)) return;
+
+      const audio = decodeStudentAudio(payload);
+      const now = Date.now();
+
+      if (
+        audio.codecId === AUDIO_CODEC_SILENT ||
+        audio.data.byteLength === 0
+      ) {
+        if (
+          store.activeSpeaker?.key === session.clientKey &&
+          now - store.activeSpeaker.lastVoiceAt > 1200
+        ) {
+          store.activeSpeaker = null;
+          this.broadcastStudentStatuses(session.roomCode);
+          this.sendRosterToTeachers(session.roomCode);
+        }
+        return;
+      }
+
+      // Enforce 1 active student speaker at a time so total downlink stays strictly <= 64 kbps
+      if (
+        store.activeSpeaker &&
+        store.activeSpeaker.key !== session.clientKey &&
+        now - store.activeSpeaker.lastVoiceAt <= 1500
+      ) {
+        return;
+      }
+
+      const speakerChanged = store.activeSpeaker?.key !== session.clientKey;
+      store.activeSpeaker = {
+        key: session.clientKey,
+        name: session.name,
+        lastVoiceAt: now,
+      };
+      if (speakerChanged) {
+        this.broadcastStudentStatuses(session.roomCode);
+        this.sendRosterToTeachers(session.roomCode);
+      }
+
+      const verifiedPayload = encodeStudentAudio({
+        codecId: audio.codecId,
+        durationMs: audio.durationMs,
+        speakerId: session.clientKey,
+        data: audio.data,
+      });
+      const outFrame = packFrame(
+        EventType.STUDENT_AUDIO,
+        0,
+        timestamp,
+        verifiedPayload,
+      );
+      store.recordAndAssignSequence(outFrame);
+
+      // Send to teacher(s) and other admitted students in the room
+      for (const client of this.clients) {
+        if (
+          client.roomCode !== session.roomCode ||
+          client.ws.readyState !== WebSocket.OPEN
+        ) {
+          continue;
+        }
+        if (client.role === "teacher") {
+          client.ws.send(outFrame, { binary: true });
+          client.bytesSent += outFrame.byteLength;
+        } else if (
+          client !== session &&
+          client.admitted &&
+          !client.kicked
+        ) {
+          this.attachGovernor(client);
+          client.governor!.enqueue(
+            EventType.STUDENT_AUDIO,
+            new Uint8Array(outFrame),
+          );
+        }
+      }
+    }
+  }
+
+  private handleModerationCommand(
+    session: ClientSession,
+    payload: Uint8Array,
+  ): void {
+    const cmd = decodeModeration(payload);
+    const store = this.getStore(session.roomCode);
+
+    switch (cmd.action) {
+      case ModerationAction.ALLOW_MIC_ONE: {
+        store.setMicAllowed(cmd.targetId, cmd.enabled);
+        for (const client of this.clients) {
+          if (
+            client.role === "student" &&
+            client.roomCode === session.roomCode &&
+            client.clientKey === cmd.targetId
+          ) {
+            if (cmd.enabled) client.handRaised = false;
+            this.sendStudentStatus(client);
+          }
+        }
+        this.sendRosterToTeachers(session.roomCode);
+        break;
+      }
+      case ModerationAction.ALLOW_MIC_ALL: {
+        store.allowAllMics = cmd.enabled;
+        if (
+          !cmd.enabled &&
+          store.activeSpeaker &&
+          !store.isMicAllowed(store.activeSpeaker.key)
+        ) {
+          store.activeSpeaker = null;
+        }
+        this.broadcastStudentStatuses(session.roomCode);
+        this.sendRosterToTeachers(session.roomCode);
+        break;
+      }
+      case ModerationAction.KICK_STUDENT: {
+        let targetName = cmd.targetId;
+        for (const client of this.clients) {
+          if (
+            client.role === "student" &&
+            client.roomCode === session.roomCode &&
+            client.clientKey === cmd.targetId
+          ) {
+            targetName = client.name;
+            break;
+          }
+        }
+        store.kickUser(cmd.targetId, targetName);
+        for (const client of this.clients) {
+          if (
+            client.role === "student" &&
+            client.roomCode === session.roomCode &&
+            client.clientKey === cmd.targetId
+          ) {
+            client.kicked = true;
+            client.admitted = false;
+            client.governor?.clear();
+            this.sendStudentStatus(client);
+            setTimeout(() => {
+              if (client.ws.readyState === WebSocket.OPEN) {
+                client.ws.close(4003, "Removed by host");
+              }
+            }, 150);
+          }
+        }
+        this.broadcastStudentStatuses(session.roomCode);
+        this.sendRosterToTeachers(session.roomCode);
+        break;
+      }
+      case ModerationAction.ALLOW_STUDENT: {
+        store.allowUser(cmd.targetId);
+        for (const client of this.clients) {
+          if (
+            client.role === "student" &&
+            client.roomCode === session.roomCode &&
+            client.clientKey === cmd.targetId
+          ) {
+            client.kicked = false;
+            client.admitted = true;
+            this.attachGovernor(client);
+            this.sendStudentStatus(client);
+            if (!client.catchupDone) {
+              this.deliverCatchup(client);
+            }
+          }
+        }
+        this.sendRosterToTeachers(session.roomCode);
+        break;
+      }
+      case ModerationAction.SET_ADMISSION_MODE: {
+        store.requireApproval = cmd.enabled;
+        this.sendRosterToTeachers(session.roomCode);
+        break;
+      }
+    }
+  }
+
   /**
-   * Updates session role and room upon JOIN handshake.
+   * Updates session role, room, and display identity upon JOIN handshake.
    */
   private handleJoinHandshake(
     session: ClientSession,
@@ -359,16 +767,25 @@ export class RelayServer {
     // Only allow JOIN to set role if not locked by a verified Supabase token
     if (!session.userId) {
       session.role = join.role;
+      if (join.clientId) {
+        session.clientKey = join.clientId;
+      }
     }
     if (join.roomCode) {
       session.roomCode = join.roomCode;
     }
+    if (join.displayName) {
+      session.name = join.displayName;
+    }
 
     if (session.role === "teacher") {
+      session.admitted = true;
+      session.kicked = false;
       session.governor?.clear();
       session.governor = undefined;
-    } else if (!session.catchupDone) {
-      this.deliverCatchup(session);
+      this.sendRosterToTeacher(session);
+    } else {
+      this.evaluateStudentAccess(session);
     }
   }
 
@@ -390,6 +807,8 @@ export class RelayServer {
       if (
         client.role === "student" &&
         client.roomCode === roomCode &&
+        client.admitted &&
+        !client.kicked &&
         client.ws.readyState === WebSocket.OPEN
       ) {
         this.attachGovernor(client);
@@ -430,6 +849,7 @@ export class RelayServer {
         )
           continue;
         if (client.role === "student") {
+          if (!client.admitted || client.kicked) continue;
           this.attachGovernor(client);
           client.governor!.enqueue(EventType.HEARTBEAT, frame);
         } else {

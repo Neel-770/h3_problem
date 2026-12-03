@@ -24,9 +24,22 @@ export interface LectureState {
   lastAiRecapFrame: Uint8Array | null;
 }
 
+export interface ActiveSpeakerInfo {
+  key: string;
+  name: string;
+  lastVoiceAt: number;
+}
+
 export class LectureStore {
   private nextSeq: number = 1;
   private readonly eventLog: Uint8Array[] = [];
+  public allowAllMics = false;
+  public requireApproval = false;
+  public readonly kickedUsers = new Map<string, string>(); // clientKey -> displayName
+  public readonly admittedUsers = new Set<string>();
+  public readonly micAllowedUsers = new Set<string>();
+  public activeSpeaker: ActiveSpeakerInfo | null = null;
+
   private readonly state: LectureState = {
     currentSlideIndex: 0,
     totalSlides: 1,
@@ -54,8 +67,59 @@ export class LectureStore {
     header.seq = assignedSeq;
 
     this.updateRollingState(header.type, frame);
-    this.eventLog.push(new Uint8Array(frame));
+
+    // Keep persistent eventLog bounded and exclude high-rate ephemeral frames to prevent OOM at scale
+    if (
+      header.type !== EventType.AUDIO_CHUNK &&
+      header.type !== EventType.STUDENT_AUDIO &&
+      header.type !== EventType.HEARTBEAT &&
+      header.type !== EventType.POINTER
+    ) {
+      this.eventLog.push(new Uint8Array(frame));
+      if (this.eventLog.length > 4000) {
+        this.eventLog.shift();
+      }
+    }
     return { seq: assignedSeq, header };
+  }
+
+  public isKicked(clientKey: string): boolean {
+    return this.kickedUsers.has(clientKey);
+  }
+
+  public kickUser(clientKey: string, name: string): void {
+    this.kickedUsers.set(clientKey, name);
+    this.admittedUsers.delete(clientKey);
+    this.micAllowedUsers.delete(clientKey);
+    if (this.activeSpeaker?.key === clientKey) {
+      this.activeSpeaker = null;
+    }
+  }
+
+  public allowUser(clientKey: string): void {
+    this.kickedUsers.delete(clientKey);
+    this.admittedUsers.add(clientKey);
+  }
+
+  public isAdmitted(clientKey: string): boolean {
+    if (this.kickedUsers.has(clientKey)) return false;
+    if (!this.requireApproval) return true;
+    return this.admittedUsers.has(clientKey);
+  }
+
+  public isMicAllowed(clientKey: string): boolean {
+    return this.allowAllMics || this.micAllowedUsers.has(clientKey);
+  }
+
+  public setMicAllowed(clientKey: string, allowed: boolean): void {
+    if (allowed) {
+      this.micAllowedUsers.add(clientKey);
+    } else {
+      this.micAllowedUsers.delete(clientKey);
+      if (this.activeSpeaker?.key === clientKey && !this.allowAllMics) {
+        this.activeSpeaker = null;
+      }
+    }
   }
 
   /**
