@@ -99,6 +99,9 @@ function logStudentEvent(header: EventHeader, detail: string): void {
   const typeName = EventType[header.type] || `0x${header.type.toString(16)}`;
   entry.innerHTML = `<span class="log-time">[#${header.seq}|${header.timestamp}ms]</span> <span class="log-type">${typeName}</span> <span class="log-info">${detail}</span>`;
   studentEventLog.prepend(entry);
+  if (studentEventLog.children.length > 50) {
+    studentEventLog.lastElementChild?.remove();
+  }
 }
 
 /**

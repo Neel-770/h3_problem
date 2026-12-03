@@ -112,6 +112,9 @@ function logActivity(type: string, detail: string): void {
   const time = new Date().toLocaleTimeString();
   entry.innerHTML = `<span class="log-time">[${time}]</span> <span class="log-type">${type}</span> <span class="log-info">${detail}</span>`;
   dispatchLog.prepend(entry);
+  if (dispatchLog.children.length > 50) {
+    dispatchLog.lastElementChild?.remove();
+  }
 }
 
 /**
@@ -392,12 +395,17 @@ async function runSlideTrickleLoop(): Promise<void> {
       }
 
       const chunks = chunkSlideData(slide.index, quality, dataBytes, chunkSize);
+      if (chunks.length === 0) {
+        transmittedQualities.add(`${slide.index}-${quality}`);
+        await new Promise((r) => setTimeout(r, 20));
+        continue;
+      }
 
+      const startSlideIndex = currentSlideIndex;
       let allDispatched = true;
       for (const chunk of chunks) {
-        // INSTANT PREEMPTION: If active slide changed to ANY other slide, stop immediately!
-        // Never waste bandwidth sending an inactive slide when teacher is waiting on a new slide.
-        if (slide.index !== currentSlideIndex) {
+        // Preemption: ONLY break if teacher navigated to a different slide while this task was transmitting!
+        if (currentSlideIndex !== startSlideIndex) {
           allDispatched = false;
           break;
         }
