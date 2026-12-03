@@ -10,7 +10,9 @@
   --accent-amber: #f59e0b;
   --accent-red: #ef4444;
   --border-color: #475569;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial,
+    sans-serif;
 }
 
 * {
@@ -173,7 +175,6 @@ canvas.whiteboard {
   cursor: crosshair;
 }
 
-
 .tool-btn {
   border: 2px solid transparent;
   padding: 0.35rem 0.65rem;
@@ -298,7 +299,9 @@ canvas.whiteboard {
   color: var(--text-primary);
   font-size: 0.95rem;
   outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .form-input:focus {
@@ -365,3 +368,34 @@ canvas.whiteboard {
   margin-bottom: 1.5rem;
 }
 
+@media (max-width: 768px) {
+  header {
+    padding: 0.75rem 1rem;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.65rem;
+  }
+
+  .telemetry-bar {
+    padding: 0.5rem 1rem;
+    gap: 0.75rem 1rem;
+    font-size: 0.78rem;
+  }
+
+  .container {
+    padding: 0.85rem;
+  }
+
+  .card {
+    padding: 0.9rem;
+  }
+
+  .role-selector {
+    grid-template-columns: 1fr;
+  }
+
+  .btn {
+    padding: 0.45rem 0.85rem;
+    font-size: 0.85rem;
+  }
+}

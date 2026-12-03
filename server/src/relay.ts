@@ -4,7 +4,7 @@
  * isolates rooms, enforces per-student 64k/32k priority token-bucket pacing,
  * and fans out frames to connected students.
  */
-import { WebSocket } from 'ws';
+import { WebSocket } from "ws";
 import {
   EventType,
   ActiveConfig,
@@ -14,20 +14,26 @@ import {
   packFrame,
   unpackHeader,
   decodeJoin,
-} from '@lowcast/shared';
-import { LectureStore } from './state.js';
-import { BandwidthGovernor } from './governor.js';
-import { verifySupabaseToken, persistRoomState, archiveLectureEvent, isSupabaseAdminReady } from './supabase.js';
+} from "@lowcast/shared";
+import { LectureStore } from "./state.js";
+import { BandwidthGovernor } from "./governor.js";
+import { GeminiRoomAssistant } from "./gemini.js";
+import {
+  verifySupabaseToken,
+  persistRoomState,
+  archiveLectureEvent,
+  isSupabaseAdminReady,
+} from "./supabase.js";
 
 export interface ClientConnectOptions {
-  role: 'teacher' | 'student';
+  role: "teacher" | "student";
   roomCode: string;
   token?: string;
 }
 
 interface ClientSession {
   ws: WebSocket;
-  role: 'teacher' | 'student';
+  role: "teacher" | "student";
   roomCode: string;
   userId?: string;
   id: string;
@@ -43,11 +49,19 @@ export class RelayServer {
   private readonly clients = new Set<ClientSession>();
   private lectureStartTime = Date.now();
   private lastStatsCalcTime = Date.now();
+  private congestedTicks = 0;
+  private clearTicks = 0;
+  private autoDegraded = false;
+  private readonly gemini: GeminiRoomAssistant;
 
   constructor(defaultStore?: LectureStore) {
     if (defaultStore) {
-      this.stores.set('room-101', defaultStore);
+      this.stores.set("room-101", defaultStore);
     }
+
+    this.gemini = new GeminiRoomAssistant((roomCode, type, frame) => {
+      this.fanoutToStudents(roomCode, frame, type);
+    });
 
     // Recalculate real-time per-client bandwidth every 1 second
     setInterval(() => {
@@ -56,7 +70,7 @@ export class RelayServer {
   }
 
   private getStore(roomCode: string): LectureStore {
-    const key = roomCode || 'room-101';
+    const key = roomCode || "room-101";
     let store = this.stores.get(key);
     if (!store) {
       store = new LectureStore();
@@ -67,23 +81,31 @@ export class RelayServer {
 
   private attachGovernor(session: ClientSession): void {
     if (session.governor) return;
-    session.governor = new BandwidthGovernor(ActiveConfig.totalBandwidthCapBps, (frame) => {
-      if (session.ws.readyState !== WebSocket.OPEN) return false;
-      session.ws.send(frame, { binary: true });
-      session.bytesSent += frame.byteLength;
-      return true;
-    });
+    session.governor = new BandwidthGovernor(
+      ActiveConfig.totalBandwidthCapBps,
+      (frame) => {
+        if (session.ws.readyState !== WebSocket.OPEN) return false;
+        session.ws.send(frame, { binary: true });
+        session.bytesSent += frame.byteLength;
+        return true;
+      },
+      () => session.ws.bufferedAmount,
+    );
   }
 
   /**
    * Switches active bandwidth ceiling (64 kbps <-> 32 kbps) across server and all governors.
    */
   public setBandwidthMode(capKbps: 64 | 32): void {
-    updateActiveConfig(capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG);
+    updateActiveConfig(
+      capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG,
+    );
     for (const client of this.clients) {
       client.governor?.setCapBps(ActiveConfig.totalBandwidthCapBps);
     }
-    console.log(`[Relay] Bandwidth cap switched to ${ActiveConfig.totalBandwidthCapBps / 1000} kbps`);
+    console.log(
+      `[Relay] Bandwidth cap switched to ${ActiveConfig.totalBandwidthCapBps / 1000} kbps`,
+    );
   }
 
   /**
@@ -94,10 +116,50 @@ export class RelayServer {
     const elapsedSec = (now - this.lastStatsCalcTime) / 1000;
     if (elapsedSec <= 0) return;
 
+    let anyCongested = false;
     for (const client of this.clients) {
       const deltaBytes = client.bytesSent - client.lastBytesSent;
-      client.measuredKbps = Number(((deltaBytes * 8) / (elapsedSec * 1000)).toFixed(2));
+      client.measuredKbps = Number(
+        ((deltaBytes * 8) / (elapsedSec * 1000)).toFixed(2),
+      );
       client.lastBytesSent = client.bytesSent;
+
+      if (
+        client.role === "student" &&
+        (client.ws.bufferedAmount > 24_576 ||
+          (client.governor?.getQueuedBytes() ?? 0) > 16_384)
+      ) {
+        anyCongested = true;
+      }
+    }
+
+    if (anyCongested) {
+      this.congestedTicks++;
+      this.clearTicks = 0;
+      if (
+        !this.autoDegraded &&
+        this.congestedTicks >= 3 &&
+        ActiveConfig.totalBandwidthCapBps > 32_000
+      ) {
+        this.autoDegraded = true;
+        this.setBandwidthMode(32);
+        console.log(
+          "[Relay] Auto-degraded to 32 kbps due to sustained student socket congestion",
+        );
+      }
+    } else {
+      this.congestedTicks = 0;
+      if (this.autoDegraded) {
+        this.clearTicks++;
+        if (this.clearTicks >= 10) {
+          this.autoDegraded = false;
+          this.clearTicks = 0;
+          this.setBandwidthMode(64);
+          console.log(
+            "[Relay] Auto-recovered to 64 kbps after congestion cleared",
+          );
+        }
+      }
     }
     this.lastStatsCalcTime = now;
   }
@@ -114,17 +176,17 @@ export class RelayServer {
       liveKbps: c.measuredKbps,
       queuedBytes: c.governor?.getQueuedBytes() ?? 0,
       droppedFrames: c.governor?.droppedFrames ?? 0,
-      status: c.ws.readyState === WebSocket.OPEN ? 'connected' : 'closed',
+      status: c.ws.readyState === WebSocket.OPEN ? "connected" : "closed",
     }));
 
     const maxStudentKbps = clients
-      .filter((c) => c.role === 'student')
+      .filter((c) => c.role === "student")
       .reduce((max, c) => Math.max(max, c.liveKbps), 0);
 
     const capKbps = ActiveConfig.totalBandwidthCapBps / 1000;
 
     return {
-      status: 'operational',
+      status: "operational",
       uptimeSec: Math.round((Date.now() - this.lectureStartTime) / 1000),
       totalClients: this.clients.size,
       activeRooms: Array.from(this.stores.keys()),
@@ -139,11 +201,14 @@ export class RelayServer {
   /**
    * Registers a newly connected client, verifies optional Supabase token, and delivers catch-up.
    */
-  public registerClient(ws: WebSocket, opts: ClientConnectOptions): ClientSession {
+  public registerClient(
+    ws: WebSocket,
+    opts: ClientConnectOptions,
+  ): ClientSession {
     const session: ClientSession = {
       ws,
       role: opts.role,
-      roomCode: opts.roomCode || 'room-101',
+      roomCode: opts.roomCode || "room-101",
       id: Math.random().toString(36).slice(2, 9),
       bytesSent: 0,
       lastBytesSent: 0,
@@ -152,7 +217,7 @@ export class RelayServer {
     };
     this.clients.add(session);
 
-    if (session.role === 'student') {
+    if (session.role === "student") {
       this.attachGovernor(session);
       this.deliverCatchup(session);
     }
@@ -166,7 +231,7 @@ export class RelayServer {
         if (verified.roomCode && !opts.roomCode) {
           session.roomCode = verified.roomCode;
         }
-        if (session.role === 'teacher') {
+        if (session.role === "teacher") {
           session.governor?.clear();
           session.governor = undefined;
         } else {
@@ -178,16 +243,16 @@ export class RelayServer {
       });
     }
 
-    ws.on('message', (data: Buffer | ArrayBuffer, isBinary: boolean) => {
+    ws.on("message", (data: Buffer | ArrayBuffer, isBinary: boolean) => {
       this.handleMessage(session, data, isBinary);
     });
 
-    ws.on('close', () => {
+    ws.on("close", () => {
       session.governor?.clear();
       this.clients.delete(session);
     });
 
-    ws.on('error', (err) => {
+    ws.on("error", (err) => {
       console.error(`[Relay] Socket error on ${session.id}:`, err);
     });
 
@@ -199,7 +264,7 @@ export class RelayServer {
    * WHY: Live P0 audio automatically preempts P3 catch-up slide chunks under the same hard cap.
    */
   private deliverCatchup(session: ClientSession): void {
-    if (session.catchupDone || session.role !== 'student') return;
+    if (session.catchupDone || session.role !== "student") return;
     session.catchupDone = true;
     this.attachGovernor(session);
 
@@ -215,7 +280,11 @@ export class RelayServer {
   /**
    * Handles incoming binary message from a client session.
    */
-  private handleMessage(session: ClientSession, rawData: Buffer | ArrayBuffer, _isBinary: boolean): void {
+  private handleMessage(
+    session: ClientSession,
+    rawData: Buffer | ArrayBuffer,
+    _isBinary: boolean,
+  ): void {
     const bytes = new Uint8Array(rawData as ArrayBuffer);
     if (bytes.byteLength < 9) return;
 
@@ -226,10 +295,24 @@ export class RelayServer {
         return;
       }
 
-      if (session.role === 'teacher') {
+      if (session.role === "teacher") {
         const store = this.getStore(session.roomCode);
         const { seq } = store.recordAndAssignSequence(bytes);
         this.fanoutToStudents(session.roomCode, bytes, header.type);
+
+        if (header.type === EventType.AUDIO_CHUNK) {
+          this.gemini.ingestAudioFrame(
+            session.roomCode,
+            bytes.subarray(9),
+            store,
+          );
+        } else if (
+          header.type === EventType.CLEAR &&
+          bytes.length >= 10 &&
+          bytes[9] === 1
+        ) {
+          this.gemini.resetRoom(session.roomCode);
+        }
 
         // Non-blocking Postgres archival for state-changing events (skip high-rate audio/pointer)
         if (
@@ -241,7 +324,7 @@ export class RelayServer {
             session.roomCode,
             summary.slideIndex,
             summary.totalSlides,
-            ActiveConfig.totalBandwidthCapBps / 1000
+            ActiveConfig.totalBandwidthCapBps / 1000,
           );
         }
         if (
@@ -249,7 +332,13 @@ export class RelayServer {
           header.type !== EventType.POINTER &&
           header.type !== EventType.HEARTBEAT
         ) {
-          void archiveLectureEvent(session.roomCode, seq, header.type, header.timestamp, bytes.subarray(9));
+          void archiveLectureEvent(
+            session.roomCode,
+            seq,
+            header.type,
+            header.timestamp,
+            bytes.subarray(9),
+          );
         }
       }
     } catch (err) {
@@ -260,7 +349,10 @@ export class RelayServer {
   /**
    * Updates session role and room upon JOIN handshake.
    */
-  private handleJoinHandshake(session: ClientSession, payload: Uint8Array): void {
+  private handleJoinHandshake(
+    session: ClientSession,
+    payload: Uint8Array,
+  ): void {
     if (payload.byteLength < 3) return;
     const join = decodeJoin(payload);
 
@@ -272,7 +364,7 @@ export class RelayServer {
       session.roomCode = join.roomCode;
     }
 
-    if (session.role === 'teacher') {
+    if (session.role === "teacher") {
       session.governor?.clear();
       session.governor = undefined;
     } else if (!session.catchupDone) {
@@ -280,14 +372,23 @@ export class RelayServer {
     }
   }
 
+  public async askAi(roomCode: string, question: string): Promise<string> {
+    const store = this.getStore(roomCode);
+    return this.gemini.answerQuestion(roomCode, question, store);
+  }
+
   /**
    * Fans out binary event frame through each student's priority token-bucket governor.
    */
-  public fanoutToStudents(roomCode: string, frame: Uint8Array, type: EventType): void {
+  public fanoutToStudents(
+    roomCode: string,
+    frame: Uint8Array,
+    type: EventType,
+  ): void {
     const copy = new Uint8Array(frame);
     for (const client of this.clients) {
       if (
-        client.role === 'student' &&
+        client.role === "student" &&
         client.roomCode === roomCode &&
         client.ws.readyState === WebSocket.OPEN
       ) {
@@ -305,7 +406,11 @@ export class RelayServer {
     const payload = new Uint8Array(8);
     const view = new DataView(payload.buffer);
     view.setUint32(0, elapsedMs, false);
-    view.setUint32(4, Math.max(0, elapsedMs - ActiveConfig.playoutBufferMs), false);
+    view.setUint32(
+      4,
+      Math.max(0, elapsedMs - ActiveConfig.playoutBufferMs),
+      false,
+    );
 
     // Collect rooms with connected clients
     const activeRooms = new Set<string>();
@@ -319,8 +424,12 @@ export class RelayServer {
       store.recordAndAssignSequence(frame);
 
       for (const client of this.clients) {
-        if (client.roomCode !== roomCode || client.ws.readyState !== WebSocket.OPEN) continue;
-        if (client.role === 'student') {
+        if (
+          client.roomCode !== roomCode ||
+          client.ws.readyState !== WebSocket.OPEN
+        )
+          continue;
+        if (client.role === "student") {
           this.attachGovernor(client);
           client.governor!.enqueue(EventType.HEARTBEAT, frame);
         } else {

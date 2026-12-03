@@ -1,10 +1,11 @@
 /**
- * Low-bitrate Opus Audio Capture (Teacher) and 250ms Jitter-Buffered Playout (Student).
+ * Low-bitrate Opus Audio Capture (Teacher) and 250ms Ring-Buffer AudioWorklet Playout (Student).
  * Uses Web Audio API + WebCodecs (AudioEncoder / AudioDecoder) with raw Opus frames
- * so audio fits cleanly into 24 kbps (64k profile) or 16 kbps (32k profile).
+ * + VAD/DTX silence gating so audio fits cleanly under 24 kbps (64k) or 16 kbps (32k).
  */
+import { AUDIO_CODEC_OPUS, AUDIO_CODEC_SILENT } from "@lowcast/shared";
 
-const WORKLET_SOURCE = `
+const MIC_WORKLET_SOURCE = `
 class LowCastMicProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
@@ -47,10 +48,104 @@ class LowCastMicProcessor extends AudioWorkletProcessor {
 registerProcessor('lowcast-mic-processor', LowCastMicProcessor);
 `;
 
-export type AudioFrameCallback = (opusBytes: Uint8Array, durationMs: number) => void;
+const PLAYOUT_WORKLET_SOURCE = `
+class LowCastPlayoutProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const capacity = (options.processorOptions && options.processorOptions.capacitySamples) || 48000;
+    this.targetBufferSamples = (options.processorOptions && options.processorOptions.targetBufferSamples) || 12000;
+    this.ring = new Float32Array(capacity);
+    this.capacity = capacity;
+    this.writePtr = 0;
+    this.readPtr = 0;
+    this.available = 0;
+    this.isBuffering = true;
+    this.reportTick = 0;
+
+    this.port.onmessage = (e) => {
+      const msg = e.data;
+      if (!msg) return;
+      if (msg.type === 'pcm' && msg.samples) {
+        const samples = msg.samples;
+        // Drop oldest samples if buffer overflows (> 1s) to prevent runaway latency
+        if (this.available + samples.length > this.capacity) {
+          const overflow = this.available + samples.length - this.capacity;
+          this.readPtr = (this.readPtr + overflow) % this.capacity;
+          this.available -= overflow;
+        }
+        for (let i = 0; i < samples.length; i++) {
+          this.ring[this.writePtr] = samples[i];
+          this.writePtr = (this.writePtr + 1) % this.capacity;
+        }
+        this.available += samples.length;
+        if (this.isBuffering && this.available >= this.targetBufferSamples) {
+          this.isBuffering = false;
+        }
+      } else if (msg.type === 'reset') {
+        this.writePtr = 0;
+        this.readPtr = 0;
+        this.available = 0;
+        this.isBuffering = true;
+      }
+    };
+  }
+
+  process(_inputs, outputs) {
+    const output = outputs[0];
+    if (!output || output.length === 0) return true;
+    const channel = output[0];
+
+    if (this.isBuffering || this.available < channel.length) {
+      channel.fill(0);
+      if (!this.isBuffering && this.available === 0) {
+        this.isBuffering = true;
+      }
+    } else {
+      for (let i = 0; i < channel.length; i++) {
+        channel[i] = this.ring[this.readPtr];
+        this.readPtr = (this.readPtr + 1) % this.capacity;
+      }
+      this.available -= channel.length;
+    }
+
+    this.reportTick++;
+    if (this.reportTick >= 15) {
+      this.reportTick = 0;
+      this.port.postMessage({ type: 'stats', available: this.available, isBuffering: this.isBuffering });
+    }
+    return true;
+  }
+}
+registerProcessor('lowcast-playout-processor', LowCastPlayoutProcessor);
+`;
+
+function resampleLinear(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number,
+): Float32Array {
+  if (fromRate === toRate) return input;
+  const outLen = Math.round((input.length * toRate) / fromRate);
+  const out = new Float32Array(outLen);
+  const ratio = (input.length - 1) / Math.max(1, outLen - 1);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const next = Math.min(idx + 1, input.length - 1);
+    out[i] = input[idx] * (1 - frac) + input[next] * frac;
+  }
+  return out;
+}
+
+export type AudioFrameCallback = (
+  opusBytes: Uint8Array,
+  durationMs: number,
+  codecId: number,
+) => void;
 
 /**
- * Teacher microphone capture & Opus encoder.
+ * Teacher microphone capture & Opus encoder with VAD silence gating.
  */
 export class AudioCapturer {
   private ctx: AudioContext | null = null;
@@ -63,9 +158,16 @@ export class AudioCapturer {
   private muted = false;
   private running = false;
   private frameCounter = 0;
+  private actualSampleRate = 48000;
+  private silentFramesCount = 0;
+  private lastSilentKeepaliveAt = 0;
   private readonly onFrame: AudioFrameCallback;
 
-  constructor(bitrateBps: number, durationMs: number, onFrame: AudioFrameCallback) {
+  constructor(
+    bitrateBps: number,
+    durationMs: number,
+    onFrame: AudioFrameCallback,
+  ) {
     this.bitrateBps = bitrateBps;
     this.durationMs = durationMs;
     this.onFrame = onFrame;
@@ -73,9 +175,9 @@ export class AudioCapturer {
 
   public static isSupported(): boolean {
     return (
-      typeof AudioEncoder !== 'undefined' &&
-      typeof AudioData !== 'undefined' &&
-      typeof navigator !== 'undefined' &&
+      typeof AudioEncoder !== "undefined" &&
+      typeof AudioData !== "undefined" &&
+      typeof navigator !== "undefined" &&
       !!navigator.mediaDevices?.getUserMedia
     );
   }
@@ -98,7 +200,9 @@ export class AudioCapturer {
   public async start(): Promise<void> {
     if (this.running) return;
     if (!AudioCapturer.isSupported()) {
-      throw new Error('WebCodecs AudioEncoder is not supported in this browser (use Chrome/Edge/Firefox).');
+      throw new Error(
+        "WebCodecs AudioEncoder is not supported in this browser (use Chrome/Edge/Firefox).",
+      );
     }
 
     this.stream = await navigator.mediaDevices.getUserMedia({
@@ -111,17 +215,26 @@ export class AudioCapturer {
       },
     });
 
-    this.ctx = new AudioContext({ sampleRate: 48000 });
+    try {
+      this.ctx = new AudioContext({ sampleRate: 48000 });
+    } catch {
+      this.ctx = new AudioContext();
+    }
+    this.actualSampleRate = this.ctx.sampleRate;
     await this.ctx.resume();
 
-    const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
+    const blob = new Blob([MIC_WORKLET_SOURCE], {
+      type: "application/javascript",
+    });
     this.workletUrl = URL.createObjectURL(blob);
     await this.ctx.audioWorklet.addModule(this.workletUrl);
 
     this.configureEncoder();
 
-    const targetSamples = Math.round((48000 * this.durationMs) / 1000);
-    this.workletNode = new AudioWorkletNode(this.ctx, 'lowcast-mic-processor', {
+    const targetSamples = Math.round(
+      (this.actualSampleRate * this.durationMs) / 1000,
+    );
+    this.workletNode = new AudioWorkletNode(this.ctx, "lowcast-mic-processor", {
       numberOfInputs: 1,
       numberOfOutputs: 1,
       channelCount: 1,
@@ -129,15 +242,51 @@ export class AudioCapturer {
     });
 
     this.workletNode.port.onmessage = (e: MessageEvent<Float32Array>) => {
-      if (!this.running || this.muted || !this.encoder || this.encoder.state !== 'configured') {
+      if (
+        !this.running ||
+        this.muted ||
+        !this.encoder ||
+        this.encoder.state !== "configured"
+      ) {
         return;
       }
-      const samples = e.data;
+
+      const rawSamples = e.data;
+      let sumSq = 0;
+      for (let i = 0; i < rawSamples.length; i++) {
+        sumSq += rawSamples[i] * rawSamples[i];
+      }
+      const rms = Math.sqrt(sumSq / rawSamples.length);
+
+      // VAD with 6-frame (~240ms) hangover before gating silence into 2-byte keepalives
+      if (rms < 0.0035) {
+        this.silentFramesCount++;
+        if (this.silentFramesCount > 6) {
+          const nowMs = performance.now();
+          if (nowMs - this.lastSilentKeepaliveAt >= 240) {
+            this.lastSilentKeepaliveAt = nowMs;
+            this.onFrame(
+              new Uint8Array(0),
+              this.durationMs,
+              AUDIO_CODEC_SILENT,
+            );
+          }
+          this.frameCounter++;
+          return;
+        }
+      } else {
+        this.silentFramesCount = 0;
+      }
+
+      const samples =
+        this.actualSampleRate === 48000
+          ? rawSamples
+          : resampleLinear(rawSamples, this.actualSampleRate, 48000);
       const timestampUs = this.frameCounter * this.durationMs * 1000;
       this.frameCounter++;
 
       const audioData = new AudioData({
-        format: 'f32',
+        format: "f32",
         sampleRate: 48000,
         numberOfFrames: samples.length,
         numberOfChannels: 1,
@@ -164,7 +313,7 @@ export class AudioCapturer {
   }
 
   private configureEncoder(): void {
-    if (this.encoder && this.encoder.state !== 'closed') {
+    if (this.encoder && this.encoder.state !== "closed") {
       this.encoder.close();
     }
 
@@ -173,21 +322,23 @@ export class AudioCapturer {
       output: (chunk: EncodedAudioChunk) => {
         const bytes = new Uint8Array(chunk.byteLength);
         chunk.copyTo(bytes);
-        const chunkMs = chunk.duration ? Math.round(chunk.duration / 1000) : activeDurationMs;
-        this.onFrame(bytes, chunkMs || activeDurationMs);
+        const chunkMs = chunk.duration
+          ? Math.round(chunk.duration / 1000)
+          : activeDurationMs;
+        this.onFrame(bytes, chunkMs || activeDurationMs, AUDIO_CODEC_OPUS);
       },
       error: (err: DOMException) => {
-        console.error('[AudioCapturer] Encoder error:', err);
+        console.error("[AudioCapturer] Encoder error:", err);
       },
     });
 
     this.encoder.configure({
-      codec: 'opus',
+      codec: "opus",
       sampleRate: 48000,
       numberOfChannels: 1,
       bitrate: this.bitrateBps,
       opus: {
-        application: 'voip',
+        application: "voip",
         frameDuration: activeDurationMs * 1000,
       },
     } as AudioEncoderConfig);
@@ -201,8 +352,13 @@ export class AudioCapturer {
     this.durationMs = durationMs;
     if (!this.running) return;
 
-    const targetSamples = Math.round((48000 * durationMs) / 1000);
-    this.workletNode?.port.postMessage({ type: 'setTargetSamples', samples: targetSamples });
+    const targetSamples = Math.round(
+      (this.actualSampleRate * durationMs) / 1000,
+    );
+    this.workletNode?.port.postMessage({
+      type: "setTargetSamples",
+      samples: targetSamples,
+    });
     this.configureEncoder();
   }
 
@@ -215,7 +371,7 @@ export class AudioCapturer {
     }
     this.workletNode = null;
 
-    if (this.encoder && this.encoder.state !== 'closed') {
+    if (this.encoder && this.encoder.state !== "closed") {
       this.encoder.close();
     }
     this.encoder = null;
@@ -242,29 +398,24 @@ interface PendingDecodeMeta {
   durationMs: number;
 }
 
-interface BufferedAudioChunk {
-  buffer: AudioBuffer;
-  teacherTsMs: number;
-  durationMs: number;
-}
-
 /**
- * Student Opus decoder + 250ms playout jitter buffer acting as the lecture Master Clock.
+ * Student Opus decoder + 250ms ring-buffer AudioWorklet playout acting as lecture Master Clock.
  */
 export class AudioPlayoutEngine {
   private ctx: AudioContext | null = null;
   private decoder: AudioDecoder | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private workletUrl: string | null = null;
   private enabled = false;
   private muted = false;
   private gainNode: GainNode | null = null;
 
   private readonly targetBufferMs: number;
   private readonly pendingMeta: PendingDecodeMeta[] = [];
-  private readonly prebuffer: BufferedAudioChunk[] = [];
-  private prebufferedMs = 0;
+  private actualSampleRate = 48000;
+  private bufferedSamples = 0;
   private isBuffering = true;
 
-  private nextPlayCtxTime = 0;
   private anchorCtxTime = 0;
   private anchorTeacherTs = 0;
   private hasAnchor = false;
@@ -277,7 +428,10 @@ export class AudioPlayoutEngine {
   }
 
   public static isSupported(): boolean {
-    return typeof AudioDecoder !== 'undefined' && typeof EncodedAudioChunk !== 'undefined';
+    return (
+      typeof AudioDecoder !== "undefined" &&
+      typeof EncodedAudioChunk !== "undefined"
+    );
   }
 
   public isEnabled(): boolean {
@@ -292,23 +446,70 @@ export class AudioPlayoutEngine {
    * Returns true if audio has arrived recently and is actively driving playback.
    */
   public isAudioActive(): boolean {
-    return this.enabled && this.hasAnchor && performance.now() - this.lastAudioArrivalMs < 2000;
+    return (
+      this.enabled &&
+      this.hasAnchor &&
+      performance.now() - this.lastAudioArrivalMs < 2000
+    );
   }
 
   public async enable(): Promise<void> {
     if (!AudioPlayoutEngine.isSupported()) {
-      throw new Error('WebCodecs AudioDecoder is not supported in this browser.');
+      throw new Error(
+        "WebCodecs AudioDecoder is not supported in this browser.",
+      );
     }
 
     if (!this.ctx) {
-      this.ctx = new AudioContext({ sampleRate: 48000 });
+      try {
+        this.ctx = new AudioContext({ sampleRate: 48000 });
+      } catch {
+        this.ctx = new AudioContext();
+      }
+      this.actualSampleRate = this.ctx.sampleRate;
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.muted ? 0 : 1;
       this.gainNode.connect(this.ctx.destination);
+
+      const blob = new Blob([PLAYOUT_WORKLET_SOURCE], {
+        type: "application/javascript",
+      });
+      this.workletUrl = URL.createObjectURL(blob);
+      await this.ctx.audioWorklet.addModule(this.workletUrl);
+
+      const targetBufferSamples = Math.round(
+        (this.actualSampleRate * this.targetBufferMs) / 1000,
+      );
+      this.workletNode = new AudioWorkletNode(
+        this.ctx,
+        "lowcast-playout-processor",
+        {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          processorOptions: {
+            capacitySamples: this.actualSampleRate, // 1s circular buffer
+            targetBufferSamples,
+          },
+        },
+      );
+      this.workletNode.port.onmessage = (
+        e: MessageEvent<{
+          type: string;
+          available: number;
+          isBuffering: boolean;
+        }>,
+      ) => {
+        if (e.data?.type === "stats") {
+          this.bufferedSamples = e.data.available;
+          this.isBuffering = e.data.isBuffering;
+        }
+      };
+      this.workletNode.connect(this.gainNode);
     }
     await this.ctx.resume();
 
-    if (!this.decoder || this.decoder.state === 'closed') {
+    if (!this.decoder || this.decoder.state === "closed") {
       this.initDecoder();
     }
     this.enabled = true;
@@ -324,30 +525,47 @@ export class AudioPlayoutEngine {
   private initDecoder(): void {
     this.decoder = new AudioDecoder({
       output: (audioData: AudioData) => {
-        const meta = this.pendingMeta.shift() ?? { teacherTsMs: 0, durationMs: 40 };
+        const meta = this.pendingMeta.shift() ?? {
+          teacherTsMs: 0,
+          durationMs: 40,
+        };
         this.handleDecodedAudio(audioData, meta);
       },
       error: (err: DOMException) => {
-        console.warn('[AudioPlayout] Decoder error, resetting:', err);
+        console.warn("[AudioPlayout] Decoder error, resetting:", err);
         this.pendingMeta.length = 0;
       },
     });
 
     this.decoder.configure({
-      codec: 'opus',
+      codec: "opus",
       sampleRate: 48000,
       numberOfChannels: 1,
     });
   }
 
   /**
-   * Feeds a received Opus AUDIO_CHUNK into the decoder and 250ms jitter buffer.
+   * Feeds a received Opus AUDIO_CHUNK (or DTX silent keepalive) into the decoder/worklet ring buffer.
    */
-  public pushFrame(teacherTsMs: number, durationMs: number, opusData: Uint8Array): void {
+  public pushFrame(
+    teacherTsMs: number,
+    durationMs: number,
+    opusData: Uint8Array,
+    codecId = AUDIO_CODEC_OPUS,
+  ): void {
     this.lastAudioArrivalMs = performance.now();
-    if (!this.enabled || !this.decoder || this.decoder.state !== 'configured') return;
+    if (!this.enabled || !this.ctx) return;
 
-    // Deduplicate stale frames unless teacher clock reset (e.g. page reload)
+    if (codecId === AUDIO_CODEC_SILENT || opusData.byteLength === 0) {
+      if (this.hasAnchor) {
+        this.anchorTeacherTs = teacherTsMs;
+        this.anchorCtxTime = this.ctx.currentTime;
+      }
+      return;
+    }
+
+    if (!this.decoder || this.decoder.state !== "configured") return;
+
     if (
       this.lastEnqueuedTeacherTs >= 0 &&
       teacherTsMs <= this.lastEnqueuedTeacherTs &&
@@ -359,7 +577,7 @@ export class AudioPlayoutEngine {
 
     this.pendingMeta.push({ teacherTsMs, durationMs });
     const chunk = new EncodedAudioChunk({
-      type: 'key',
+      type: "key",
       timestamp: this.decodeTimestampUs,
       duration: durationMs * 1000,
       data: opusData as unknown as BufferSource,
@@ -369,81 +587,43 @@ export class AudioPlayoutEngine {
     try {
       this.decoder.decode(chunk);
     } catch (err) {
-      console.warn('[AudioPlayout] Decode rejected frame:', err);
+      console.warn("[AudioPlayout] Decode rejected frame:", err);
       this.pendingMeta.pop();
     }
   }
 
-  private handleDecodedAudio(audioData: AudioData, meta: PendingDecodeMeta): void {
-    if (!this.ctx || !this.gainNode) {
+  private handleDecodedAudio(
+    audioData: AudioData,
+    meta: PendingDecodeMeta,
+  ): void {
+    if (!this.ctx || !this.workletNode) {
       audioData.close();
       return;
     }
 
     const frames = audioData.numberOfFrames;
-    const pcm = new Float32Array(frames);
+    const pcm48k = new Float32Array(frames);
     try {
-      audioData.copyTo(pcm, { planeIndex: 0, format: 'f32-planar' });
+      audioData.copyTo(pcm48k, { planeIndex: 0, format: "f32-planar" });
     } catch {
-      audioData.copyTo(pcm, { planeIndex: 0, format: 'f32' });
+      audioData.copyTo(pcm48k, { planeIndex: 0, format: "f32" });
     } finally {
       audioData.close();
     }
 
-    const audioBuffer = this.ctx.createBuffer(1, frames, 48000);
-    audioBuffer.copyToChannel(pcm, 0);
+    const pcm =
+      this.actualSampleRate === 48000
+        ? pcm48k
+        : resampleLinear(pcm48k, 48000, this.actualSampleRate);
 
-    if (this.isBuffering) {
-      this.prebuffer.push({
-        buffer: audioBuffer,
-        teacherTsMs: meta.teacherTsMs,
-        durationMs: meta.durationMs,
-      });
-      this.prebufferedMs += meta.durationMs;
+    this.workletNode.port.postMessage({ type: "pcm", samples: pcm }, [
+      pcm.buffer,
+    ]);
 
-      if (this.prebufferedMs >= this.targetBufferMs) {
-        this.isBuffering = false;
-        this.nextPlayCtxTime = this.ctx.currentTime + 0.02;
-        while (this.prebuffer.length > 0) {
-          this.scheduleChunk(this.prebuffer.shift()!);
-        }
-        this.prebufferedMs = 0;
-      }
-      return;
-    }
-
-    // Underrun recovery: re-enter jitter buffering if playout cursor fell behind
-    if (this.ctx.currentTime > this.nextPlayCtxTime + 0.08) {
-      this.isBuffering = true;
-      this.prebuffer.push({
-        buffer: audioBuffer,
-        teacherTsMs: meta.teacherTsMs,
-        durationMs: meta.durationMs,
-      });
-      this.prebufferedMs = meta.durationMs;
-      return;
-    }
-
-    this.scheduleChunk({
-      buffer: audioBuffer,
-      teacherTsMs: meta.teacherTsMs,
-      durationMs: meta.durationMs,
-    });
-  }
-
-  private scheduleChunk(item: BufferedAudioChunk): void {
-    if (!this.ctx || !this.gainNode) return;
-
-    const startTime = Math.max(this.ctx.currentTime + 0.01, this.nextPlayCtxTime);
-    const src = this.ctx.createBufferSource();
-    src.buffer = item.buffer;
-    src.connect(this.gainNode);
-    src.start(startTime);
-
-    this.anchorCtxTime = startTime;
-    this.anchorTeacherTs = item.teacherTsMs;
+    const bufferedSec = this.bufferedSamples / this.actualSampleRate;
+    this.anchorCtxTime = this.ctx.currentTime + bufferedSec;
+    this.anchorTeacherTs = meta.teacherTsMs;
     this.hasAnchor = true;
-    this.nextPlayCtxTime = startTime + item.buffer.duration;
   }
 
   /**
@@ -451,7 +631,9 @@ export class AudioPlayoutEngine {
    */
   public getLectureClockMs(): number | null {
     if (!this.ctx || !this.hasAnchor) return null;
-    return this.anchorTeacherTs + (this.ctx.currentTime - this.anchorCtxTime) * 1000;
+    return (
+      this.anchorTeacherTs + (this.ctx.currentTime - this.anchorCtxTime) * 1000
+    );
   }
 
   /**
@@ -459,23 +641,34 @@ export class AudioPlayoutEngine {
    */
   public getBufferLevelMs(): number {
     if (!this.enabled) return this.targetBufferMs;
-    if (this.isBuffering) return Math.round(this.prebufferedMs);
-    if (!this.ctx) return 0;
-    return Math.max(0, Math.round((this.nextPlayCtxTime - this.ctx.currentTime) * 1000));
+    return Math.max(
+      0,
+      Math.round((this.bufferedSamples / this.actualSampleRate) * 1000),
+    );
   }
 
   public stop(): void {
     this.enabled = false;
     this.hasAnchor = false;
-    this.prebuffer.length = 0;
     this.pendingMeta.length = 0;
-    if (this.decoder && this.decoder.state !== 'closed') {
+    try {
+      this.workletNode?.port.postMessage({ type: "reset" });
+      this.workletNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.workletNode = null;
+    if (this.decoder && this.decoder.state !== "closed") {
       this.decoder.close();
     }
     this.decoder = null;
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;
+    }
+    if (this.workletUrl) {
+      URL.revokeObjectURL(this.workletUrl);
+      this.workletUrl = null;
     }
   }
 }

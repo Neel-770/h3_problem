@@ -10,9 +10,13 @@ import {
   unpackHeader,
   encodeJoin,
   DEFAULT_CONFIG,
-} from '@lowcast/shared';
+} from "@lowcast/shared";
 
-export type FrameHandler = (header: EventHeader, payload: Uint8Array, rawFrame: Uint8Array) => void;
+export type FrameHandler = (
+  header: EventHeader,
+  payload: Uint8Array,
+  rawFrame: Uint8Array,
+) => void;
 export type StatusHandler = (connected: boolean) => void;
 
 export interface NetworkOptions {
@@ -23,7 +27,7 @@ export interface NetworkOptions {
 
 export class NetworkClient {
   private ws: WebSocket | null = null;
-  private readonly role: 'teacher' | 'student';
+  private readonly role: "teacher" | "student";
   private readonly roomCode: string;
   private token?: string;
   private readonly frameHandlers: Set<FrameHandler> = new Set();
@@ -32,17 +36,17 @@ export class NetworkClient {
   private isExplicitlyClosed = false;
   private readonly baseWsUrl: string;
 
-  constructor(role: 'teacher' | 'student', options: NetworkOptions = {}) {
+  constructor(role: "teacher" | "student", options: NetworkOptions = {}) {
     this.role = role;
-    this.roomCode = options.roomCode || 'room-101';
+    this.roomCode = options.roomCode || "room-101";
     this.token = options.token;
 
-    const envWsUrl = import.meta.env.VITE_WS_URL;
+    const envWsUrl = process.env.NEXT_PUBLIC_WS_URL;
     if (envWsUrl) {
-      this.baseWsUrl = envWsUrl.replace(/\/$/, '');
+      this.baseWsUrl = envWsUrl.replace(/\/$/, "");
     } else {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const host = window.location.hostname || 'localhost';
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const host = window.location.hostname || "localhost";
       const wsPort = options.wsPort ?? DEFAULT_CONFIG.network.wsPort;
       this.baseWsUrl = `${protocol}//${host}:${wsPort}`;
     }
@@ -58,7 +62,7 @@ export class NetworkClient {
       room: this.roomCode,
     });
     if (this.token) {
-      params.set('token', this.token);
+      params.set("token", this.token);
     }
     return `${this.baseWsUrl}?${params.toString()}`;
   }
@@ -70,17 +74,19 @@ export class NetworkClient {
     this.isExplicitlyClosed = false;
     try {
       this.ws = new WebSocket(this.buildWsUrl());
-      this.ws.binaryType = 'arraybuffer';
+      this.ws.binaryType = "arraybuffer";
 
       this.ws.onopen = () => {
-        console.log(`[NetworkClient] Connected as ${this.role} (room: ${this.roomCode})`);
+        console.log(
+          `[NetworkClient] Connected as ${this.role} (room: ${this.roomCode})`,
+        );
         this.notifyStatus(true);
         this.sendHandshake();
       };
 
       this.ws.onmessage = (event: MessageEvent) => {
         if (!(event.data instanceof ArrayBuffer)) {
-          console.warn('[NetworkClient] Received non-binary message, skipping');
+          console.warn("[NetworkClient] Received non-binary message, skipping");
           return;
         }
 
@@ -94,7 +100,7 @@ export class NetworkClient {
             handler(header, payload, raw);
           }
         } catch (err) {
-          console.error('[NetworkClient] Error parsing incoming frame:', err);
+          console.error("[NetworkClient] Error parsing incoming frame:", err);
         }
       };
 
@@ -106,10 +112,10 @@ export class NetworkClient {
       };
 
       this.ws.onerror = (err) => {
-        console.error('[NetworkClient] WebSocket error:', err);
+        console.error("[NetworkClient] WebSocket error:", err);
       };
     } catch (err) {
-      console.error('[NetworkClient] Connection failure:', err);
+      console.error("[NetworkClient] Connection failure:", err);
       this.scheduleReconnect();
     }
   }
@@ -125,7 +131,7 @@ export class NetworkClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
-    console.log('[NetworkClient] Reconnecting in 1.5s...');
+    console.log("[NetworkClient] Reconnecting in 1.5s...");
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
@@ -135,7 +141,11 @@ export class NetworkClient {
   /**
    * Packs and transmits a binary frame.
    */
-  public send(type: EventType, timestamp: number, payload: Uint8Array = new Uint8Array(0)): boolean {
+  public send(
+    type: EventType,
+    timestamp: number,
+    payload: Uint8Array = new Uint8Array(0),
+  ): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
     }

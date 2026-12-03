@@ -6,7 +6,7 @@
  *   P2: Vector Ink & Pointer (STROKE_*, POINTER)
  *   P3: Slide Assets (SLIDE_DATA chunks — sheds/pauses first under pressure)
  */
-import { EventType } from '@lowcast/shared';
+import { EventType } from "@lowcast/shared";
 
 export type PriorityLevel = 0 | 1 | 2 | 3;
 
@@ -16,23 +16,37 @@ interface QueuedFrame {
 }
 
 export class BandwidthGovernor {
-  private readonly queues: [QueuedFrame[], QueuedFrame[], QueuedFrame[], QueuedFrame[]] = [[], [], [], []];
+  private readonly queues: [
+    QueuedFrame[],
+    QueuedFrame[],
+    QueuedFrame[],
+    QueuedFrame[],
+  ] = [[], [], [], []];
   private rateBytesPerSec: number;
   private maxBurstBytes: number;
   private tokens: number;
   private lastRefillMs: number;
   private drainTimer: NodeJS.Timeout | null = null;
   private readonly onSend: (frame: Uint8Array) => boolean;
+  private readonly getSocketBufferedBytes?: () => number;
 
   public droppedFrames = 0;
 
-  constructor(capBps: number, onSend: (frame: Uint8Array) => boolean) {
+  constructor(
+    capBps: number,
+    onSend: (frame: Uint8Array) => boolean,
+    getSocketBufferedBytes?: () => number,
+  ) {
     this.rateBytesPerSec = capBps / 8;
     // Allow 250ms burst (2,000 B at 64 kbps) so 1024 B slide chunks + audio fit smoothly without exceeding 1s cap
-    this.maxBurstBytes = Math.max(1200, Math.round(this.rateBytesPerSec * 0.25));
+    this.maxBurstBytes = Math.max(
+      1200,
+      Math.round(this.rateBytesPerSec * 0.25),
+    );
     this.tokens = this.maxBurstBytes;
     this.lastRefillMs = Date.now();
     this.onSend = onSend;
+    this.getSocketBufferedBytes = getSocketBufferedBytes;
   }
 
   /**
@@ -40,7 +54,10 @@ export class BandwidthGovernor {
    */
   public setCapBps(capBps: number): void {
     this.rateBytesPerSec = capBps / 8;
-    this.maxBurstBytes = Math.max(1200, Math.round(this.rateBytesPerSec * 0.25));
+    this.maxBurstBytes = Math.max(
+      1200,
+      Math.round(this.rateBytesPerSec * 0.25),
+    );
     this.tokens = Math.min(this.tokens, this.maxBurstBytes);
   }
 
@@ -56,6 +73,8 @@ export class BandwidthGovernor {
       case EventType.HEARTBEAT:
       case EventType.JOIN:
       case EventType.SNAPSHOT:
+      case EventType.CAPTION:
+      case EventType.AI_RECAP:
         return 1;
       case EventType.STROKE_START:
       case EventType.STROKE_POINTS:
@@ -128,6 +147,14 @@ export class BandwidthGovernor {
     this.refillTokens();
 
     outer: for (let p = 0; p < 4; p++) {
+      // TCP bufferbloat guard: hold P2/P3 if socket send buffer > 8 KB so P0 audio stays unblocked
+      if (
+        p >= 2 &&
+        this.getSocketBufferedBytes &&
+        this.getSocketBufferedBytes() > 8192
+      ) {
+        break outer;
+      }
       const q = this.queues[p];
       while (q.length > 0) {
         const next = q[0];
