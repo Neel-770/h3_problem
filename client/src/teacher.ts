@@ -8,19 +8,25 @@ import {
   SlideQuality,
   ToolType,
   NormalizedPoint,
+  ActiveConfig,
   DEFAULT_CONFIG,
+  LOW_BANDWIDTH_32K_CONFIG,
+  updateActiveConfig,
   encodeStrokeStart,
   encodeDeltaPoints,
   encodeStrokeEnd,
   encodeClear,
   encodeSlideChange,
   encodeSlideData,
+  encodeAudioChunk,
 } from '@lowcast/shared';
 import { NetworkClient } from './network.js';
 import { TelemetryTracker } from './telemetry.js';
 import { SlidePage, processImageFile, processPdfFile, chunkSlideData } from './slides.js';
 import { saveSession, loadSession, clearSession } from './storage.js';
-import { getCurrentSession, signOut } from './auth.js';
+import { getCurrentSession, refreshAuthSession, signOut } from './auth.js';
+import { uploadSlideBackup } from './supabase.js';
+import { AudioCapturer } from './audio.js';
 import {
   normalizePoint,
   formatStrokeColor,
@@ -35,9 +41,11 @@ const statusBadge = document.getElementById('conn-status') as HTMLSpanElement;
 const userBadge = document.getElementById('user-badge') as HTMLSpanElement | null;
 const roomBadge = document.getElementById('room-badge') as HTMLSpanElement | null;
 const btnSignOut = document.getElementById('btn-sign-out') as HTMLButtonElement | null;
+const statAudioKbps = document.getElementById('stat-audio-kbps') as HTMLSpanElement;
 const statInkKbps = document.getElementById('stat-ink-kbps') as HTMLSpanElement;
 const statSlideKbps = document.getElementById('stat-slide-kbps') as HTMLSpanElement;
 const statTotalKbps = document.getElementById('stat-total-kbps') as HTMLSpanElement;
+const statCapLabel = document.getElementById('stat-cap-label') as HTMLSpanElement;
 const slideInfo = document.getElementById('slide-info') as HTMLSpanElement;
 const slideCounterBadge = document.getElementById('slide-counter-badge') as HTMLSpanElement;
 const dispatchLog = document.getElementById('dispatch-log') as HTMLDivElement;
@@ -45,6 +53,8 @@ const fileSlides = document.getElementById('file-slides') as HTMLInputElement;
 const btnPrevSlide = document.getElementById('btn-prev-slide') as HTMLButtonElement;
 const btnNextSlide = document.getElementById('btn-next-slide') as HTMLButtonElement;
 const btnResetSlides = document.getElementById('btn-reset-slides') as HTMLButtonElement;
+const btnMicToggle = document.getElementById('btn-mic-toggle') as HTMLButtonElement;
+const selectBandwidthMode = document.getElementById('select-bandwidth-mode') as HTMLSelectElement;
 const btnClearCanvas = document.getElementById('btn-clear-canvas') as HTMLButtonElement;
 const selectWidth = document.getElementById('select-width') as HTMLSelectElement;
 const slideCanvas = document.getElementById('slide-canvas') as HTMLCanvasElement;
@@ -55,22 +65,41 @@ const inkCtx = inkCanvas.getContext('2d')!;
 
 // Session & User Setup
 const session = getCurrentSession();
+const activeRoomCode = session?.user?.roomCode || 'room-101';
 if (session && session.user) {
   if (userBadge) userBadge.textContent = `👨‍🏫 ${session.user.name}`;
-  if (roomBadge) roomBadge.textContent = `Room: ${session.user.roomCode || 'room-101'}`;
+  if (roomBadge) roomBadge.textContent = `Room: ${activeRoomCode}`;
 }
 
 if (btnSignOut) {
-  btnSignOut.addEventListener('click', () => {
-    signOut();
+  btnSignOut.addEventListener('click', async () => {
+    await signOut();
     window.location.href = '/';
   });
 }
 
 // State variables
-const client = new NetworkClient('teacher');
+const client = new NetworkClient('teacher', {
+  roomCode: activeRoomCode,
+  token: session?.accessToken,
+});
 const telemetry = new TelemetryTracker();
 const lectureStartTime = performance.now();
+
+const audioCapturer = new AudioCapturer(
+  ActiveConfig.audioBitrateBps,
+  ActiveConfig.audioChunkDurationMs,
+  (opusBytes, durationMs) => {
+    const now = Math.round(performance.now() - lectureStartTime);
+    const payload = encodeAudioChunk({
+      codecId: 0,
+      durationMs,
+      data: opusBytes,
+    });
+    client.send(EventType.AUDIO_CHUNK, now, payload);
+    telemetry.recordFrame(EventType.AUDIO_CHUNK, 9 + payload.length);
+  }
+);
 
 let slides: SlidePage[] = [];
 let currentSlideIndex = 0;
@@ -183,7 +212,7 @@ function onPointerMove(e: PointerEvent): void {
 function flushInkBatch(): void {
   if (!activeStroke || rawPointBuffer.length <= 1 || !lastSentPoint) return;
 
-  const simplified = processRawPoints(rawPointBuffer, DEFAULT_CONFIG.rdpTolerance);
+  const simplified = processRawPoints(rawPointBuffer, ActiveConfig.rdpTolerance);
   // Remove reference point if already sent
   const pointsToSend = simplified.slice(1);
   if (pointsToSend.length === 0) return;
@@ -199,12 +228,12 @@ function flushInkBatch(): void {
 }
 
 /**
- * Starts 100ms batch interval timer for active drawing.
- * WHY: Batching limits network packet frequency to 10Hz, preventing packet flooding.
+ * Starts batch interval timer for active drawing.
+ * WHY: Batching limits network packet frequency to <=10Hz, preventing packet flooding.
  */
 function startInkBatcher(): void {
   if (inkBatchTimer) return;
-  inkBatchTimer = window.setInterval(flushInkBatch, DEFAULT_CONFIG.inkBatchIntervalMs);
+  inkBatchTimer = window.setInterval(flushInkBatch, ActiveConfig.inkBatchIntervalMs);
 }
 
 /**
@@ -378,7 +407,6 @@ async function runSlideTrickleLoop(): Promise<void> {
 
   try {
     const chunkSize = 1024;
-    const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / DEFAULT_CONFIG.slideTrickleRateBps);
 
     while (slides.length > 0) {
       const task = getNextSlideToTransmit();
@@ -411,6 +439,7 @@ async function runSlideTrickleLoop(): Promise<void> {
         }
 
         sendSlideChunk(chunk);
+        const chunkDelayMs = Math.round((chunkSize * 8 * 1000) / ActiveConfig.slideTrickleRateBps);
         await new Promise((r) => setTimeout(r, chunkDelayMs));
       }
 
@@ -496,6 +525,10 @@ async function onSlideFilesSelected(e: Event): Promise<void> {
   }
 
   logActivity('SLIDE', `Loaded ${slides.length} slide pages successfully (Background prefetch active)`);
+  for (const s of slides) {
+    void uploadSlideBackup(activeRoomCode, s.index, SlideQuality.PREVIEW, s.previewWebP);
+    void uploadSlideBackup(activeRoomCode, s.index, SlideQuality.FULL, s.fullWebP);
+  }
   await saveSession({ slides, currentSlideIndex: 0, slideStrokes: [] });
   activateSlide(0);
 }
@@ -586,12 +619,65 @@ function setupToolControls(): void {
   });
 }
 
+async function toggleMicrophone(): Promise<void> {
+  if (!audioCapturer.isRunning()) {
+    try {
+      await audioCapturer.start();
+      btnMicToggle.textContent = '🎤 Live Mic (Mute)';
+      btnMicToggle.style.background = '#15803d';
+      logActivity('AUDIO', `Streaming ${ActiveConfig.audioBitrateBps / 1000} kbps Opus (${ActiveConfig.audioChunkDurationMs}ms frames)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Microphone access denied';
+      logActivity('AUDIO_ERR', msg);
+      alert(msg);
+    }
+    return;
+  }
+
+  const nextMuted = !audioCapturer.isMuted();
+  audioCapturer.setMuted(nextMuted);
+  if (nextMuted) {
+    btnMicToggle.textContent = '🔇 Muted (Unmute)';
+    btnMicToggle.style.background = '#b45309';
+    logActivity('AUDIO', 'Microphone muted');
+  } else {
+    btnMicToggle.textContent = '🎤 Live Mic (Mute)';
+    btnMicToggle.style.background = '#15803d';
+    logActivity('AUDIO', 'Microphone unmuted');
+  }
+}
+
+async function applyBandwidthMode(capKbps: 64 | 32): Promise<void> {
+  updateActiveConfig(capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG);
+  statCapLabel.textContent = `/ ${capKbps} kbps`;
+  audioCapturer.setProfile(ActiveConfig.audioBitrateBps, ActiveConfig.audioChunkDurationMs);
+
+  const apiBase =
+    import.meta.env.VITE_API_URL ||
+    `${window.location.protocol}//${window.location.hostname || 'localhost'}:${DEFAULT_CONFIG.network.wsPort}`;
+  try {
+    await fetch(`${apiBase.replace(/\/$/, '')}/config/bandwidth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capKbps }),
+    });
+    logActivity('GOVERNOR', `Switched network cap to ${capKbps} kbps`);
+  } catch {
+    logActivity('GOVERNOR', `Local profile set to ${capKbps} kbps (server update failed)`);
+  }
+}
+
 // Attach event listeners
 client.onStatus(handleConnectionStatus);
 fileSlides.addEventListener('change', onSlideFilesSelected);
 btnPrevSlide.addEventListener('click', () => activateSlide(currentSlideIndex - 1));
 btnNextSlide.addEventListener('click', () => activateSlide(currentSlideIndex + 1));
 btnResetSlides.addEventListener('click', resetAllSlides);
+btnMicToggle.addEventListener('click', () => { void toggleMicrophone(); });
+selectBandwidthMode.addEventListener('change', () => {
+  const cap = selectBandwidthMode.value === '32' ? 32 : 64;
+  void applyBandwidthMode(cap);
+});
 btnClearCanvas.addEventListener('click', clearWhiteboard);
 
 inkCanvas.addEventListener('pointerdown', onPointerDown);
@@ -612,12 +698,18 @@ slideCtx.fillText('No Slides Loaded — Use "Upload Slides" or Draw Below', slid
 // Telemetry tick interval (twice per second)
 setInterval(() => {
   const m = telemetry.tick();
+  statAudioKbps.textContent = `${m.audioKbps.toFixed(2)} kbps`;
   statInkKbps.textContent = `${m.inkKbps.toFixed(2)} kbps`;
   statSlideKbps.textContent = `${m.slidesKbps.toFixed(2)} kbps`;
   statTotalKbps.textContent = `${m.totalKbps.toFixed(2)} kbps`;
 }, 500);
 
-client.connect();
+void refreshAuthSession().then((fresh) => {
+  if (fresh?.accessToken) {
+    client.setToken(fresh.accessToken);
+  }
+  client.connect();
+});
 
 // Restore previously loaded presentation if teacher refreshed the page
 restoreSavedSession();

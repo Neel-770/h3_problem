@@ -109,6 +109,20 @@ export interface HeartbeatPayload {
   playoutTargetTime: number;
 }
 
+/** AUDIO_CHUNK payload: 2-byte header + raw Opus frame */
+export interface AudioChunkPayload {
+  codecId: number;      // uint8: 0 = Opus mono 48kHz
+  durationMs: number;   // uint8: frame span in ms (e.g. 40 or 60)
+  data: Uint8Array;     // Raw Opus encoded frame bytes
+}
+
+/** JOIN handshake payload */
+export interface JoinPayload {
+  role: 'student' | 'teacher';
+  clientVersion: number;
+  roomCode?: string;
+}
+
 /** Telemetry metrics reported and rendered on UI */
 export interface TelemetryMetrics {
   audioKbps: number;

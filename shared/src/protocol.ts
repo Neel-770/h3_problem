@@ -12,6 +12,8 @@ import {
   ClearPayload,
   SlideChangePayload,
   SlideDataPayload,
+  AudioChunkPayload,
+  JoinPayload,
   SlideQuality,
   ToolType,
 } from './types.js';
@@ -363,6 +365,66 @@ export function decodeHeartbeat(buf: Uint8Array): { serverTime: number; playoutT
     serverTime: view.getUint32(0, false),
     playoutTargetTime: view.getUint32(4, false),
   };
+}
+
+/**
+ * Encodes AUDIO_CHUNK payload (2-byte header + Opus frame).
+ * WHY: Keeps per-frame audio overhead to 2 bytes (11 bytes total with 9B frame header).
+ */
+export function encodeAudioChunk(p: AudioChunkPayload): Uint8Array {
+  const buf = new Uint8Array(2 + p.data.byteLength);
+  buf[0] = p.codecId & 0xff;
+  buf[1] = p.durationMs & 0xff;
+  buf.set(p.data, 2);
+  return buf;
+}
+
+/**
+ * Decodes AUDIO_CHUNK payload.
+ */
+export function decodeAudioChunk(buf: Uint8Array): AudioChunkPayload {
+  if (buf.byteLength < 3) throw new Error('AudioChunk payload too short');
+  return {
+    codecId: buf[0],
+    durationMs: buf[1],
+    data: buf.subarray(2),
+  };
+}
+
+/**
+ * Encodes JOIN handshake payload.
+ * Backwards-compatible with 3-byte [role, verHi, verLo] and optional roomCode.
+ */
+export function encodeJoin(p: JoinPayload): Uint8Array {
+  const roomBytes = p.roomCode ? new TextEncoder().encode(p.roomCode) : new Uint8Array(0);
+  const len = roomBytes.byteLength > 0 ? 4 + roomBytes.byteLength : 3;
+  const buf = new Uint8Array(len);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  view.setUint8(0, p.role === 'teacher' ? 1 : 0);
+  view.setUint16(1, p.clientVersion, false);
+  if (roomBytes.byteLength > 0) {
+    view.setUint8(3, Math.min(255, roomBytes.byteLength));
+    buf.set(roomBytes.subarray(0, 255), 4);
+  }
+  return buf;
+}
+
+/**
+ * Decodes JOIN handshake payload.
+ */
+export function decodeJoin(buf: Uint8Array): JoinPayload {
+  if (buf.byteLength < 3) throw new Error('Join payload too short');
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const role = view.getUint8(0) === 1 ? 'teacher' : 'student';
+  const clientVersion = view.getUint16(1, false);
+  let roomCode: string | undefined;
+  if (buf.byteLength >= 4) {
+    const roomLen = view.getUint8(3);
+    if (roomLen > 0 && buf.byteLength >= 4 + roomLen) {
+      roomCode = new TextDecoder().decode(buf.subarray(4, 4 + roomLen));
+    }
+  }
+  return { role, clientVersion, roomCode };
 }
 
 /**

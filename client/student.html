@@ -13,6 +13,7 @@
         <span id="user-badge" class="badge" style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; border: 1px solid #06b6d4;">🧑‍🎓 Alex Rivera</span>
         <span id="room-badge" class="badge" style="background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid #475569;">Room: room-101</span>
         <span id="conn-status" class="badge badge-disconnected">Connecting...</span>
+        <button id="btn-audio-toggle" class="btn" style="padding: 0.25rem 0.65rem; font-size: 0.8rem; cursor: pointer; background: #0f766e;">🔊 Enable Audio</button>
         <button id="btn-sign-out" class="btn btn-secondary" style="padding: 0.25rem 0.65rem; font-size: 0.8rem; cursor: pointer;">🚪 Sign Out</button>
       </div>
     </header>
@@ -22,7 +23,7 @@
       <div class="telemetry-item">
         <span class="telemetry-label">Total Bandwidth:</span>
         <span id="stat-total-kbps" class="telemetry-value">0.00 kbps</span>
-        <span style="color: var(--text-muted); font-size: 0.75rem;">/ 64 kbps</span>
+        <span id="stat-cap-label" style="color: var(--text-muted); font-size: 0.75rem;">/ 64 kbps</span>
       </div>
       <div class="telemetry-item">
         <span class="telemetry-label">Ink:</span>

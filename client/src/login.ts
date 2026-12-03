@@ -144,14 +144,14 @@ roleCardTeacher.addEventListener('click', () => setRole('teacher'));
 roleCardStudent.addEventListener('click', () => setRole('student'));
 
 // Sign In Form Submission
-formSignIn.addEventListener('submit', (e) => {
+formSignIn.addEventListener('submit', async (e) => {
   e.preventDefault();
   clearAlert();
 
   const email = inputSignInEmail.value;
   const password = inputSignInPassword.value;
 
-  const result = signIn(email, password, selectedRole);
+  const result = await signIn(email, password, selectedRole);
   if (!result.success) {
     showAlert(result.error || 'Failed to sign in.', true);
     return;
@@ -164,7 +164,7 @@ formSignIn.addEventListener('submit', (e) => {
 });
 
 // Sign Up Form Submission
-formSignUp.addEventListener('submit', (e) => {
+formSignUp.addEventListener('submit', async (e) => {
   e.preventDefault();
   clearAlert();
 
@@ -174,7 +174,7 @@ formSignUp.addEventListener('submit', (e) => {
   const roomCode = inputSignUpRoom.value || 'room-101';
   const subject = inputSignUpSubject?.value || '';
 
-  const result = signUp({
+  const result = await signUp({
     name,
     email,
     password,
@@ -188,7 +188,13 @@ formSignUp.addEventListener('submit', (e) => {
     return;
   }
 
-  showAlert(`Account created successfully! Entering classroom...`, false);
+  if (result.needsConfirmation) {
+    showAlert('Account created! Please check your email to confirm your address, then sign in.', false);
+    setTab('signin');
+    return;
+  }
+
+  showAlert('Account created successfully! Entering classroom...', false);
   setTimeout(() => {
     redirectToRole(selectedRole);
   }, 400);
@@ -212,8 +218,8 @@ btnQuickStudent.addEventListener('click', () => {
 });
 
 // Switch Account / Sign Out
-btnSwitchAccount.addEventListener('click', () => {
-  signOut();
+btnSwitchAccount.addEventListener('click', async () => {
+  await signOut();
   checkActiveSession();
   clearAlert();
 });

@@ -3,7 +3,15 @@
  * Tracks sequence numbers, active slide assets, and builds
  * catch-up snapshots for late-joining students.
  */
-import { EventType, EventHeader, unpackHeader, decodeSlideChange, decodeSlideData, decodeClear } from '@lowcast/shared';
+import {
+  EventType,
+  EventHeader,
+  ActiveConfig,
+  unpackHeader,
+  decodeSlideChange,
+  decodeSlideData,
+  decodeClear,
+} from '@lowcast/shared';
 
 export interface LectureState {
   currentSlideIndex: number;
@@ -12,6 +20,7 @@ export interface LectureState {
   lastSlideChangeFrame: Uint8Array | null;
   slideStrokes: Map<number, Map<number, Uint8Array[]>>; // slideIndex -> strokeId -> frames
   slideChunks: Map<number, Map<string, Uint8Array>>; // slideIndex -> chunkKey -> frame
+  recentAudioFrames: Uint8Array[];
 }
 
 export class LectureStore {
@@ -24,6 +33,7 @@ export class LectureStore {
     lastSlideChangeFrame: null,
     slideStrokes: new Map(),
     slideChunks: new Map(),
+    recentAudioFrames: [],
   };
 
   /**
@@ -63,6 +73,17 @@ export class LectureStore {
       case EventType.STROKE_END:
         this.handleStrokeAppend(payload, frame);
         break;
+      case EventType.AUDIO_CHUNK: {
+        const maxFrames = Math.max(
+          10,
+          Math.ceil((ActiveConfig.lateJoinAudioHistorySec * 1000) / Math.max(20, ActiveConfig.audioChunkDurationMs))
+        );
+        this.state.recentAudioFrames.push(new Uint8Array(frame));
+        if (this.state.recentAudioFrames.length > maxFrames) {
+          this.state.recentAudioFrames.shift();
+        }
+        break;
+      }
       case EventType.CLEAR: {
         const c = decodeClear(payload);
         if (c.scope === 1) {
@@ -188,6 +209,13 @@ export class LectureStore {
 
   public getCurrentSeq(): number {
     return this.nextSeq;
+  }
+
+  public getSlideSummary(): { slideIndex: number; totalSlides: number } {
+    return {
+      slideIndex: this.state.currentSlideIndex,
+      totalSlides: this.state.totalSlides,
+    };
   }
 
   public getEventLog(): readonly Uint8Array[] {

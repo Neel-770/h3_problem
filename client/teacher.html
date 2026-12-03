@@ -19,6 +19,10 @@
 
     <div class="telemetry-bar">
       <div class="telemetry-item">
+        <span class="telemetry-label">Audio Bitrate:</span>
+        <span id="stat-audio-kbps" class="telemetry-value" style="color: #34d399;">0.00 kbps</span>
+      </div>
+      <div class="telemetry-item">
         <span class="telemetry-label">Ink Bitrate:</span>
         <span id="stat-ink-kbps" class="telemetry-value">0.00 kbps</span>
       </div>
@@ -29,7 +33,7 @@
       <div class="telemetry-item">
         <span class="telemetry-label">Total Bandwidth:</span>
         <span id="stat-total-kbps" class="telemetry-value">0.00 kbps</span>
-        <span style="color: var(--text-muted); font-size: 0.75rem;">/ 64 kbps</span>
+        <span id="stat-cap-label" style="color: var(--text-muted); font-size: 0.75rem;">/ 64 kbps</span>
       </div>
       <div class="telemetry-item">
         <span class="telemetry-label">Active Slide:</span>
@@ -50,6 +54,11 @@
           <span id="slide-counter-badge" style="font-weight: 600; min-width: 60px; text-align: center;">1 / 1</span>
           <button id="btn-next-slide" class="btn btn-secondary">Next ▶</button>
           <button id="btn-reset-slides" class="btn btn-secondary" style="background: #334155;" title="Remove loaded presentation and reset to blank whiteboard">🔄 Reset Slides</button>
+          <button id="btn-mic-toggle" class="btn btn-secondary" style="background: #0f766e;" title="Start or mute 24 kbps Opus microphone stream">🎤 Start Mic</button>
+          <select id="select-bandwidth-mode" style="background: var(--bg-card); color: white; border: 1px solid var(--border-color); padding: 0.4rem; border-radius: 0.25rem;" title="Switch bandwidth governor ceiling">
+            <option value="64" selected>Cap: 64 kbps</option>
+            <option value="32">Cap: 32 kbps (Degraded)</option>
+          </select>
         </div>
 
         <!-- Inking Tools: Pen Colors, Highlighter, Eraser, Clear -->

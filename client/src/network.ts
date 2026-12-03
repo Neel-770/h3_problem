@@ -1,27 +1,66 @@
 /**
  * LowCast binary WebSocket client.
- * Handles binary message transport, framing, automatic reconnects,
- * and connection state notifications.
+ * Handles binary message transport, framing, room/JWT query params,
+ * automatic reconnects, and connection state notifications.
  */
-import { EventType, EventHeader, packFrame, unpackHeader, DEFAULT_CONFIG } from '@lowcast/shared';
+import {
+  EventType,
+  EventHeader,
+  packFrame,
+  unpackHeader,
+  encodeJoin,
+  DEFAULT_CONFIG,
+} from '@lowcast/shared';
 
 export type FrameHandler = (header: EventHeader, payload: Uint8Array, rawFrame: Uint8Array) => void;
 export type StatusHandler = (connected: boolean) => void;
 
+export interface NetworkOptions {
+  roomCode?: string;
+  token?: string;
+  wsPort?: number;
+}
+
 export class NetworkClient {
   private ws: WebSocket | null = null;
   private readonly role: 'teacher' | 'student';
+  private readonly roomCode: string;
+  private token?: string;
   private readonly frameHandlers: Set<FrameHandler> = new Set();
   private readonly statusHandlers: Set<StatusHandler> = new Set();
   private reconnectTimer: number | null = null;
   private isExplicitlyClosed = false;
-  private wsUrl: string;
+  private readonly baseWsUrl: string;
 
-  constructor(role: 'teacher' | 'student', wsPort = DEFAULT_CONFIG.network.wsPort) {
+  constructor(role: 'teacher' | 'student', options: NetworkOptions = {}) {
     this.role = role;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const host = window.location.hostname || 'localhost';
-    this.wsUrl = `${protocol}//${host}:${wsPort}?role=${role}`;
+    this.roomCode = options.roomCode || 'room-101';
+    this.token = options.token;
+
+    const envWsUrl = import.meta.env.VITE_WS_URL;
+    if (envWsUrl) {
+      this.baseWsUrl = envWsUrl.replace(/\/$/, '');
+    } else {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const host = window.location.hostname || 'localhost';
+      const wsPort = options.wsPort ?? DEFAULT_CONFIG.network.wsPort;
+      this.baseWsUrl = `${protocol}//${host}:${wsPort}`;
+    }
+  }
+
+  public setToken(token?: string): void {
+    this.token = token;
+  }
+
+  private buildWsUrl(): string {
+    const params = new URLSearchParams({
+      role: this.role,
+      room: this.roomCode,
+    });
+    if (this.token) {
+      params.set('token', this.token);
+    }
+    return `${this.baseWsUrl}?${params.toString()}`;
   }
 
   /**
@@ -30,14 +69,12 @@ export class NetworkClient {
   public connect(): void {
     this.isExplicitlyClosed = false;
     try {
-      this.ws = new WebSocket(this.wsUrl);
+      this.ws = new WebSocket(this.buildWsUrl());
       this.ws.binaryType = 'arraybuffer';
 
       this.ws.onopen = () => {
-        console.log(`[NetworkClient] Connected as ${this.role}`);
+        console.log(`[NetworkClient] Connected as ${this.role} (room: ${this.roomCode})`);
         this.notifyStatus(true);
-
-        // Send JOIN handshake
         this.sendHandshake();
       };
 
@@ -78,8 +115,11 @@ export class NetworkClient {
   }
 
   private sendHandshake(): void {
-    // JOIN payload: [role: 1 byte (0=student, 1=teacher), version: 2 bytes]
-    const payload = new Uint8Array([this.role === 'teacher' ? 1 : 0, 0, 100]);
+    const payload = encodeJoin({
+      role: this.role,
+      clientVersion: 100,
+      roomCode: this.roomCode,
+    });
     this.send(EventType.JOIN, 0, payload);
   }
 
@@ -97,7 +137,6 @@ export class NetworkClient {
    */
   public send(type: EventType, timestamp: number, payload: Uint8Array = new Uint8Array(0)): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.warn('[NetworkClient] Cannot send: WebSocket not open');
       return false;
     }
 

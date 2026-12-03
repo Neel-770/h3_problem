@@ -1,36 +1,89 @@
 /**
  * Real-time WebSocket relay for LowCast.
  * Receives teacher binary frames, stamps sequence numbers,
- * maintains state, and fans out frames to connected students.
+ * isolates rooms, enforces per-student 64k/32k priority token-bucket pacing,
+ * and fans out frames to connected students.
  */
 import { WebSocket } from 'ws';
-import { EventType, DEFAULT_CONFIG, packFrame, unpackHeader } from '@lowcast/shared';
+import {
+  EventType,
+  ActiveConfig,
+  DEFAULT_CONFIG,
+  LOW_BANDWIDTH_32K_CONFIG,
+  updateActiveConfig,
+  packFrame,
+  unpackHeader,
+  decodeJoin,
+} from '@lowcast/shared';
 import { LectureStore } from './state.js';
+import { BandwidthGovernor } from './governor.js';
+import { verifySupabaseToken, persistRoomState, archiveLectureEvent, isSupabaseAdminReady } from './supabase.js';
+
+export interface ClientConnectOptions {
+  role: 'teacher' | 'student';
+  roomCode: string;
+  token?: string;
+}
 
 interface ClientSession {
   ws: WebSocket;
   role: 'teacher' | 'student';
+  roomCode: string;
+  userId?: string;
   id: string;
   bytesSent: number;
   lastBytesSent: number;
   measuredKbps: number;
-  isCatchingUp: boolean;
   catchupDone: boolean;
+  governor?: BandwidthGovernor;
 }
 
 export class RelayServer {
-  private readonly store: LectureStore;
+  private readonly stores = new Map<string, LectureStore>();
   private readonly clients = new Set<ClientSession>();
   private lectureStartTime = Date.now();
   private lastStatsCalcTime = Date.now();
 
-  constructor(store: LectureStore) {
-    this.store = store;
+  constructor(defaultStore?: LectureStore) {
+    if (defaultStore) {
+      this.stores.set('room-101', defaultStore);
+    }
 
     // Recalculate real-time per-client bandwidth every 1 second
     setInterval(() => {
       this.calculateThroughput();
     }, 1000);
+  }
+
+  private getStore(roomCode: string): LectureStore {
+    const key = roomCode || 'room-101';
+    let store = this.stores.get(key);
+    if (!store) {
+      store = new LectureStore();
+      this.stores.set(key, store);
+    }
+    return store;
+  }
+
+  private attachGovernor(session: ClientSession): void {
+    if (session.governor) return;
+    session.governor = new BandwidthGovernor(ActiveConfig.totalBandwidthCapBps, (frame) => {
+      if (session.ws.readyState !== WebSocket.OPEN) return false;
+      session.ws.send(frame, { binary: true });
+      session.bytesSent += frame.byteLength;
+      return true;
+    });
+  }
+
+  /**
+   * Switches active bandwidth ceiling (64 kbps <-> 32 kbps) across server and all governors.
+   */
+  public setBandwidthMode(capKbps: 64 | 32): void {
+    updateActiveConfig(capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG);
+    for (const client of this.clients) {
+      client.governor?.setCapBps(ActiveConfig.totalBandwidthCapBps);
+    }
+    console.log(`[Relay] Bandwidth cap switched to ${ActiveConfig.totalBandwidthCapBps / 1000} kbps`);
   }
 
   /**
@@ -56,9 +109,11 @@ export class RelayServer {
     const clients = Array.from(this.clients).map((c) => ({
       id: c.id,
       role: c.role,
+      roomCode: c.roomCode,
       totalBytesSent: c.bytesSent,
       liveKbps: c.measuredKbps,
-      isCatchingUp: c.isCatchingUp,
+      queuedBytes: c.governor?.getQueuedBytes() ?? 0,
+      droppedFrames: c.governor?.droppedFrames ?? 0,
       status: c.ws.readyState === WebSocket.OPEN ? 'connected' : 'closed',
     }));
 
@@ -66,39 +121,69 @@ export class RelayServer {
       .filter((c) => c.role === 'student')
       .reduce((max, c) => Math.max(max, c.liveKbps), 0);
 
+    const capKbps = ActiveConfig.totalBandwidthCapBps / 1000;
+
     return {
       status: 'operational',
       uptimeSec: Math.round((Date.now() - this.lectureStartTime) / 1000),
       totalClients: this.clients.size,
-      bandwidthCapKbps: DEFAULT_CONFIG.totalBandwidthCapBps / 1000,
+      activeRooms: Array.from(this.stores.keys()),
+      supabaseConnected: isSupabaseAdminReady(),
+      bandwidthCapKbps: capKbps,
       peakStudentKbps: maxStudentKbps,
-      isCompliantUnderCap: maxStudentKbps <= (DEFAULT_CONFIG.totalBandwidthCapBps / 1000),
+      isCompliantUnderCap: maxStudentKbps <= capKbps,
       clients,
     };
   }
 
   /**
-   * Registers a newly connected client and delivers catch-up frames to students.
-   * WHY: Instant catchup guarantees late-joining students see the board in <5s.
+   * Registers a newly connected client, verifies optional Supabase token, and delivers catch-up.
    */
-  public registerClient(ws: WebSocket, role: 'teacher' | 'student'): ClientSession {
+  public registerClient(ws: WebSocket, opts: ClientConnectOptions): ClientSession {
     const session: ClientSession = {
       ws,
-      role,
+      role: opts.role,
+      roomCode: opts.roomCode || 'room-101',
       id: Math.random().toString(36).slice(2, 9),
       bytesSent: 0,
       lastBytesSent: 0,
       measuredKbps: 0,
-      isCatchingUp: false,
       catchupDone: false,
     };
     this.clients.add(session);
+
+    if (session.role === 'student') {
+      this.attachGovernor(session);
+      this.deliverCatchup(session);
+    }
+
+    // Verify Supabase JWT asynchronously if supplied
+    if (opts.token) {
+      verifySupabaseToken(opts.token).then((verified) => {
+        if (!verified || ws.readyState !== WebSocket.OPEN) return;
+        session.userId = verified.id;
+        session.role = verified.role;
+        if (verified.roomCode && !opts.roomCode) {
+          session.roomCode = verified.roomCode;
+        }
+        if (session.role === 'teacher') {
+          session.governor?.clear();
+          session.governor = undefined;
+        } else {
+          this.attachGovernor(session);
+          if (!session.catchupDone) {
+            this.deliverCatchup(session);
+          }
+        }
+      });
+    }
 
     ws.on('message', (data: Buffer | ArrayBuffer, isBinary: boolean) => {
       this.handleMessage(session, data, isBinary);
     });
 
     ws.on('close', () => {
+      session.governor?.clear();
       this.clients.delete(session);
     });
 
@@ -106,48 +191,29 @@ export class RelayServer {
       console.error(`[Relay] Socket error on ${session.id}:`, err);
     });
 
-    // Send active slide and strokes to late joiner immediately if role is known
-    if (role === 'student') {
-      this.deliverCatchup(session);
-    }
     return session;
   }
 
   /**
-   * Delivers cached active slide and ink vectors to late joiners safely within bandwidth budget.
-   * WHY: Sending frames without strict pacing causes burst spikes >100kbps, violating the 64k cap.
-   * We pace ALL catchup frames (strokes, preview chunks, full chunks) to max 50 kbps,
-   * leaving 14 kbps headroom for concurrent audio and control packets.
+   * Enqueues cached active slide and ink vectors through the student's 64k/32k priority governor.
+   * WHY: Live P0 audio automatically preempts P3 catch-up slide chunks under the same hard cap.
    */
-  private async deliverCatchup(session: ClientSession): Promise<void> {
-    if (session.isCatchingUp || session.catchupDone) return;
-    session.isCatchingUp = true;
+  private deliverCatchup(session: ClientSession): void {
+    if (session.catchupDone || session.role !== 'student') return;
+    session.catchupDone = true;
+    this.attachGovernor(session);
 
-    try {
-      const catchupFrames = this.store.getCatchupFrames();
-      // Pace catch-up at configured slide trickle rate (56 kbps)
-      const catchupPacingBps = DEFAULT_CONFIG.slideTrickleRateBps;
-
-      for (const frame of catchupFrames) {
-        if (session.ws.readyState !== WebSocket.OPEN) return;
-        session.ws.send(frame, { binary: true });
-        session.bytesSent += frame.byteLength;
-
-        // Pace every frame proportionally to its byte length so instantaneous bandwidth is bounded
-        const delayMs = Math.round((frame.byteLength * 8 * 1000) / catchupPacingBps);
-        if (delayMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.max(5, delayMs)));
-        }
-      }
-    } finally {
-      session.isCatchingUp = false;
-      session.catchupDone = true;
+    const store = this.getStore(session.roomCode);
+    const catchupFrames = store.getCatchupFrames();
+    for (const frame of catchupFrames) {
+      if (frame.byteLength < 9) continue;
+      const header = unpackHeader(frame);
+      session.governor!.enqueue(header.type, frame);
     }
   }
 
   /**
    * Handles incoming binary message from a client session.
-   * WHY: Role validation ensures only teacher can broadcast drawing and slides.
    */
   private handleMessage(session: ClientSession, rawData: Buffer | ArrayBuffer, _isBinary: boolean): void {
     const bytes = new Uint8Array(rawData as ArrayBuffer);
@@ -156,12 +222,35 @@ export class RelayServer {
     try {
       const header = unpackHeader(bytes);
       if (header.type === EventType.JOIN) {
-        this.handleJoinHandshake(session, bytes);
+        this.handleJoinHandshake(session, bytes.subarray(9));
         return;
       }
+
       if (session.role === 'teacher') {
-        const { seq } = this.store.recordAndAssignSequence(bytes);
-        this.fanoutToStudents(bytes);
+        const store = this.getStore(session.roomCode);
+        const { seq } = store.recordAndAssignSequence(bytes);
+        this.fanoutToStudents(session.roomCode, bytes, header.type);
+
+        // Non-blocking Postgres archival for state-changing events (skip high-rate audio/pointer)
+        if (
+          header.type === EventType.SLIDE_CHANGE ||
+          header.type === EventType.CLEAR
+        ) {
+          const summary = store.getSlideSummary();
+          void persistRoomState(
+            session.roomCode,
+            summary.slideIndex,
+            summary.totalSlides,
+            ActiveConfig.totalBandwidthCapBps / 1000
+          );
+        }
+        if (
+          header.type !== EventType.AUDIO_CHUNK &&
+          header.type !== EventType.POINTER &&
+          header.type !== EventType.HEARTBEAT
+        ) {
+          void archiveLectureEvent(session.roomCode, seq, header.type, header.timestamp, bytes.subarray(9));
+        }
       }
     } catch (err) {
       console.error(`[Relay] Frame processing error from ${session.id}:`, err);
@@ -169,48 +258,74 @@ export class RelayServer {
   }
 
   /**
-   * Updates session role upon JOIN handshake.
-   * WHY: Allows client to authenticate its broadcaster role dynamically.
+   * Updates session role and room upon JOIN handshake.
    */
-  private handleJoinHandshake(session: ClientSession, bytes: Uint8Array): void {
-    if (bytes.length > 9) {
-      session.role = bytes[9] === 1 ? 'teacher' : 'student';
-      if (session.role === 'student' && !session.catchupDone && !session.isCatchingUp) {
-        this.deliverCatchup(session);
-      }
+  private handleJoinHandshake(session: ClientSession, payload: Uint8Array): void {
+    if (payload.byteLength < 3) return;
+    const join = decodeJoin(payload);
+
+    // Only allow JOIN to set role if not locked by a verified Supabase token
+    if (!session.userId) {
+      session.role = join.role;
+    }
+    if (join.roomCode) {
+      session.roomCode = join.roomCode;
+    }
+
+    if (session.role === 'teacher') {
+      session.governor?.clear();
+      session.governor = undefined;
+    } else if (!session.catchupDone) {
+      this.deliverCatchup(session);
     }
   }
 
   /**
-   * Fans out binary event frame to all connected students.
-   * WHY: Direct binary pass-through keeps fan-out latency <5ms per frame.
+   * Fans out binary event frame through each student's priority token-bucket governor.
    */
-  public fanoutToStudents(frame: Uint8Array): void {
+  public fanoutToStudents(roomCode: string, frame: Uint8Array, type: EventType): void {
+    const copy = new Uint8Array(frame);
     for (const client of this.clients) {
-      if (client.role === 'student' && client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(frame, { binary: true });
-        client.bytesSent += frame.byteLength;
+      if (
+        client.role === 'student' &&
+        client.roomCode === roomCode &&
+        client.ws.readyState === WebSocket.OPEN
+      ) {
+        this.attachGovernor(client);
+        client.governor!.enqueue(type, copy);
       }
     }
   }
 
   /**
-   * Broadcasts periodic heartbeat to synchronize clocks.
-   * WHY: Provides a common time reference to measure audio-ink drift.
+   * Broadcasts periodic heartbeat to synchronize clocks per active room.
    */
   public broadcastHeartbeat(): void {
     const elapsedMs = Date.now() - this.lectureStartTime;
     const payload = new Uint8Array(8);
     const view = new DataView(payload.buffer);
     view.setUint32(0, elapsedMs, false);
-    view.setUint32(4, Math.max(0, elapsedMs - 250), false);
+    view.setUint32(4, Math.max(0, elapsedMs - ActiveConfig.playoutBufferMs), false);
 
-    const frame = packFrame(EventType.HEARTBEAT, 0, elapsedMs, payload);
-    this.store.recordAndAssignSequence(frame);
-
+    // Collect rooms with connected clients
+    const activeRooms = new Set<string>();
     for (const client of this.clients) {
-      if (client.ws.readyState === WebSocket.OPEN) {
-        client.ws.send(frame, { binary: true });
+      activeRooms.add(client.roomCode);
+    }
+
+    for (const roomCode of activeRooms) {
+      const store = this.getStore(roomCode);
+      const frame = packFrame(EventType.HEARTBEAT, 0, elapsedMs, payload);
+      store.recordAndAssignSequence(frame);
+
+      for (const client of this.clients) {
+        if (client.roomCode !== roomCode || client.ws.readyState !== WebSocket.OPEN) continue;
+        if (client.role === 'student') {
+          this.attachGovernor(client);
+          client.governor!.enqueue(EventType.HEARTBEAT, frame);
+        } else {
+          client.ws.send(frame, { binary: true });
+        }
       }
     }
   }
