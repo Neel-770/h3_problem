@@ -291,8 +291,22 @@ export default function TeacherPage() {
             9 + payload.length,
           );
 
+          const micActive =
+            !!audioCapturerRef.current?.isRunning() &&
+            !audioCapturerRef.current?.isMuted();
+          const effectiveTrickleBps = micActive
+            ? Math.min(
+                ActiveConfig.slideTrickleRateBps,
+                Math.max(
+                  8_000,
+                  ActiveConfig.totalBandwidthCapBps -
+                    ActiveConfig.audioBitrateBps -
+                    12_000,
+                ),
+              )
+            : ActiveConfig.slideTrickleRateBps;
           const chunkDelayMs = Math.round(
-            (chunkSize * 8 * 1000) / ActiveConfig.slideTrickleRateBps,
+            (chunkSize * 8 * 1000) / effectiveTrickleBps,
           );
           await new Promise((r) => setTimeout(r, chunkDelayMs));
         }
@@ -313,7 +327,7 @@ export default function TeacherPage() {
       currentSlideIndexRef.current = index;
 
       const slide = slides[index];
-      renderSlideToBackground(slide.fullWebP, index);
+      renderSlideToBackground(slide.localWebP ?? slide.fullWebP, index);
 
       const inkCanvas = inkCanvasRef.current;
       const inkCtx = inkCanvas?.getContext("2d");
@@ -1005,8 +1019,8 @@ export default function TeacherPage() {
           >
             <canvas
               ref={slideCanvasRef}
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
               style={{
                 position: "absolute",
                 top: 0,
@@ -1017,8 +1031,8 @@ export default function TeacherPage() {
             />
             <canvas
               ref={inkCanvasRef}
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}

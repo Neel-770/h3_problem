@@ -46,20 +46,20 @@ export interface SystemConfig {
 
 /** Default operational parameters targeting 64 kbps hard cap */
 export const DEFAULT_CONFIG: SystemConfig = {
-  totalBandwidthCapBps: 64_000,    // 64 kbps total budget
-  audioBitrateBps: 24_000,         // 24 kbps audio (Voice Opus)
-  audioChunkDurationMs: 40,        // 40ms native Opus frames (25 packets/sec)
-  inkBatchIntervalMs: 100,         // 100ms ink batching (10 packets/sec)
-  rdpTolerance: 1.0,               // 1.0 px normalized tolerance
-  playoutBufferMs: 250,            // 250ms target playout buffer
-  coordinateSpace: 65535,          // 16-bit unsigned integer grid (0..65535)
-  heartbeatIntervalMs: 1000,       // 1 second heartbeats
-  lateJoinAudioHistorySec: 3.0,    // 3 seconds rolling audio buffer
-  slideTrickleRateBps: 24_000,     // 24 kbps slide background trickle (leaves room for audio + ink under 64k cap)
+  totalBandwidthCapBps: 64_000, // 64 kbps total budget
+  audioBitrateBps: 24_000, // 24 kbps audio (Voice Opus)
+  audioChunkDurationMs: 40, // 40ms native Opus frames (25 packets/sec)
+  inkBatchIntervalMs: 100, // 100ms ink batching (10 packets/sec)
+  rdpTolerance: 1.0, // 1.0 px normalized tolerance
+  playoutBufferMs: 250, // 250ms target playout buffer
+  coordinateSpace: 65535, // 16-bit unsigned integer grid (0..65535)
+  heartbeatIntervalMs: 1000, // 1 second heartbeats
+  lateJoinAudioHistorySec: 3.0, // 3 seconds rolling audio buffer
+  slideTrickleRateBps: 52_000, // 52 kbps slide trickle when idle (governor caps total at 64 kbps)
 
   network: {
     wsPort: 4000,
-    wsPath: '/lowcast-ws',
+    wsPath: "/lowcast-ws",
     clientPort: 5173,
   },
 };
@@ -68,11 +68,11 @@ export const DEFAULT_CONFIG: SystemConfig = {
 export const LOW_BANDWIDTH_32K_CONFIG: SystemConfig = {
   ...DEFAULT_CONFIG,
   totalBandwidthCapBps: 32_000,
-  audioBitrateBps: 16_000,         // Reduced to 16 kbps speech
+  audioBitrateBps: 16_000, // Reduced to 16 kbps speech
   audioChunkDurationMs: 60,
-  inkBatchIntervalMs: 150,         // Batched less frequently
-  rdpTolerance: 2.5,               // More aggressive curve simplification
-  slideTrickleRateBps: 8_000,      // Slower slide background transfer
+  inkBatchIntervalMs: 150, // Batched less frequently
+  rdpTolerance: 2.5, // More aggressive curve simplification
+  slideTrickleRateBps: 8_000, // Slower slide background transfer
 };
 
 /** Active runtime configuration reference */

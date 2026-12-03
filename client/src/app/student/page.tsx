@@ -829,8 +829,8 @@ export default function StudentPage() {
           >
             <canvas
               ref={slideCanvasRef}
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
               style={{
                 position: "absolute",
                 top: 0,
@@ -841,8 +841,8 @@ export default function StudentPage() {
             />
             <canvas
               ref={inkCanvasRef}
-              width={1280}
-              height={720}
+              width={1920}
+              height={1080}
               style={{
                 position: "absolute",
                 top: 0,
