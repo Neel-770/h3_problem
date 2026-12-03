@@ -1,7 +1,7 @@
 /**
  * LowCast binary WebSocket client.
- * Handles binary message transport, framing, room/JWT query params,
- * automatic reconnects, and connection state notifications.
+ * Handles binary message transport, framing, room/JWT/identity query params,
+ * automatic reconnects (halted on moderation kick 4003), and connection state.
  */
 import {
   EventType,
@@ -17,12 +17,14 @@ export type FrameHandler = (
   payload: Uint8Array,
   rawFrame: Uint8Array,
 ) => void;
-export type StatusHandler = (connected: boolean) => void;
+export type StatusHandler = (connected: boolean, closeCode?: number) => void;
 
 export interface NetworkOptions {
   roomCode?: string;
   token?: string;
   wsPort?: number;
+  displayName?: string;
+  clientId?: string;
 }
 
 export class NetworkClient {
@@ -30,6 +32,8 @@ export class NetworkClient {
   private readonly role: "teacher" | "student";
   private readonly roomCode: string;
   private token?: string;
+  private displayName?: string;
+  private clientId?: string;
   private readonly frameHandlers: Set<FrameHandler> = new Set();
   private readonly statusHandlers: Set<StatusHandler> = new Set();
   private reconnectTimer: number | null = null;
@@ -40,6 +44,8 @@ export class NetworkClient {
     this.role = role;
     this.roomCode = options.roomCode || "room-101";
     this.token = options.token;
+    this.displayName = options.displayName;
+    this.clientId = options.clientId;
 
     const envWsUrl = process.env.NEXT_PUBLIC_WS_URL;
     if (envWsUrl) {
@@ -56,14 +62,19 @@ export class NetworkClient {
     this.token = token;
   }
 
+  public setIdentity(displayName?: string, clientId?: string): void {
+    this.displayName = displayName;
+    this.clientId = clientId;
+  }
+
   private buildWsUrl(): string {
     const params = new URLSearchParams({
       role: this.role,
       room: this.roomCode,
     });
-    if (this.token) {
-      params.set("token", this.token);
-    }
+    if (this.token) params.set("token", this.token);
+    if (this.displayName) params.set("name", this.displayName);
+    if (this.clientId) params.set("uid", this.clientId);
     return `${this.baseWsUrl}?${params.toString()}`;
   }
 
@@ -104,8 +115,12 @@ export class NetworkClient {
         }
       };
 
-      this.ws.onclose = () => {
-        this.notifyStatus(false);
+      this.ws.onclose = (ev: CloseEvent) => {
+        this.notifyStatus(false, ev.code);
+        if (ev.code === 4003) {
+          this.isExplicitlyClosed = true;
+          return;
+        }
         if (!this.isExplicitlyClosed) {
           this.scheduleReconnect();
         }
@@ -125,6 +140,8 @@ export class NetworkClient {
       role: this.role,
       clientVersion: 100,
       roomCode: this.roomCode,
+      displayName: this.displayName,
+      clientId: this.clientId,
     });
     this.send(EventType.JOIN, 0, payload);
   }
@@ -165,8 +182,8 @@ export class NetworkClient {
     return () => this.statusHandlers.delete(handler);
   }
 
-  private notifyStatus(connected: boolean): void {
-    for (const h of this.statusHandlers) h(connected);
+  private notifyStatus(connected: boolean, closeCode?: number): void {
+    for (const h of this.statusHandlers) h(connected, closeCode);
   }
 
   public close(): void {

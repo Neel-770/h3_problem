@@ -17,6 +17,13 @@ import {
   X,
   Trash2,
   Zap,
+  Mic,
+  MicOff,
+  Hand,
+  UserX,
+  Clock,
+  ArrowLeft,
+  RefreshCw,
 } from "lucide-react";
 import {
   EventType,
@@ -25,6 +32,7 @@ import {
   ActiveConfig,
   DEFAULT_CONFIG,
   TelemetryMetrics,
+  StudentStatusPayload,
   decodeStrokeStart,
   decodeDeltaPoints,
   decodeStrokeEnd,
@@ -36,10 +44,14 @@ import {
   decodeAudioChunk,
   decodeCaption,
   decodeAiRecap,
+  decodeStudentAudio,
+  decodeStudentStatus,
+  encodeHandRaise,
+  encodeStudentAudio,
 } from "@lowcast/shared";
 import { NetworkClient } from "@/network";
 import { TelemetryTracker } from "@/telemetry";
-import { AudioPlayoutEngine } from "@/audio";
+import { AudioCapturer, AudioPlayoutEngine } from "@/audio";
 import {
   formatStrokeColor,
   drawSegment,
@@ -73,6 +85,19 @@ interface StudentLogItem {
   detail: string;
 }
 
+function getStableClientId(userId?: string, isDemo?: boolean): string {
+  if (userId && !isDemo) return userId;
+  try {
+    const existing = sessionStorage.getItem("lowcast_tab_uid");
+    if (existing) return existing;
+    const created = `stu_${Math.random().toString(36).slice(2, 9)}`;
+    sessionStorage.setItem("lowcast_tab_uid", created);
+    return created;
+  } catch {
+    return `stu_${Math.random().toString(36).slice(2, 9)}`;
+  }
+}
+
 export default function StudentPage() {
   const router = useRouter();
 
@@ -82,10 +107,22 @@ export default function StudentPage() {
   const [connected, setConnected] = useState(false);
   const [audioMuted, setAudioMuted] = useState(false);
   const [audioSuspended, setAudioSuspended] = useState(false);
+  const [micState, setMicState] = useState<"off" | "live" | "muted">("off");
   const [showCaptions, setShowCaptions] = useState(true);
   const [drawerTab, setDrawerTab] = useState<"ai" | "logs" | null>(null);
   const [hasUnreadAi, setHasUnreadAi] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const [studentStatus, setStudentStatus] = useState<StudentStatusPayload>({
+    yourId: "",
+    admitted: true,
+    kicked: false,
+    micAllowed: false,
+    allowAllMics: false,
+    handRaised: false,
+    activeSpeakerId: "",
+    activeSpeakerName: "",
+  });
 
   const [liveCaption, setLiveCaption] = useState(
     "Waiting for teacher voice...",
@@ -115,8 +152,12 @@ export default function StudentPage() {
   const clientRef = useRef<NetworkClient | null>(null);
   const telemetryRef = useRef<TelemetryTracker>(new TelemetryTracker());
   const audioPlayerRef = useRef<AudioPlayoutEngine | null>(null);
+  const peerAudioPlayerRef = useRef<AudioPlayoutEngine | null>(null);
+  const studentCapturerRef = useRef<AudioCapturer | null>(null);
   const studentStartTimeRef = useRef<number>(0);
   const roomCodeRef = useRef("room-101");
+  const clientIdRef = useRef("");
+  const statusRef = useRef<StudentStatusPayload>(studentStatus);
   const logIdRef = useRef(1);
 
   // Render & sync state refs
@@ -524,17 +565,18 @@ export default function StudentPage() {
     };
   }, []);
 
-  // Mount-once initialization for WebSocket, always-on AudioPlayoutEngine, IndexedDB cache, and rAF playout loop
+  // Mount-once initialization
   useEffect(() => {
     studentStartTimeRef.current = performance.now();
 
     const session = getCurrentSession();
     const activeRoom = session?.user?.roomCode || "room-101";
+    const displayName = session?.user?.name || "Alex Rivera";
+    const stableId = getStableClientId(session?.user?.id, session?.isDemo);
     roomCodeRef.current = activeRoom;
+    clientIdRef.current = stableId;
     setRoomCode(activeRoom);
-    if (session?.user) {
-      setUserName(session.user.name);
-    }
+    setUserName(displayName);
 
     const slideCanvas = slideCanvasRef.current;
     const slideCtx = slideCanvas?.getContext("2d");
@@ -545,7 +587,9 @@ export default function StudentPage() {
 
     // Audio is always enabled automatically on entry
     const player = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
+    const peerPlayer = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
     audioPlayerRef.current = player;
+    peerAudioPlayerRef.current = peerPlayer;
 
     const unlockAudio = () => {
       void player.resumeIfSuspended().then((running) => {
@@ -558,6 +602,10 @@ export default function StudentPage() {
     void player
       .enable()
       .then(() => {
+        const sharedCtx = player.getAudioContext();
+        if (sharedCtx) {
+          void peerPlayer.enable(sharedCtx).catch(() => {});
+        }
         if (!player.isContextRunning()) {
           setAudioSuspended(true);
         }
@@ -570,24 +618,85 @@ export default function StudentPage() {
     window.addEventListener("keydown", unlockAudio, { passive: true });
     window.addEventListener("touchstart", unlockAudio, { passive: true });
 
+    // Student question mic capturer (16 kbps Opus + VAD)
+    const capturer = new AudioCapturer(
+      16_000,
+      40,
+      (opusBytes, durationMs, codecId) => {
+        const speakerId = statusRef.current.yourId || clientIdRef.current;
+        const now = Math.round(performance.now() - studentStartTimeRef.current);
+        const payload = encodeStudentAudio({
+          codecId,
+          durationMs,
+          speakerId,
+          data: opusBytes,
+        });
+        if (clientRef.current?.send(EventType.STUDENT_AUDIO, now, payload)) {
+          telemetryRef.current.recordFrame(
+            EventType.STUDENT_AUDIO,
+            9 + payload.length,
+          );
+        }
+      },
+    );
+    studentCapturerRef.current = capturer;
+
     const client = new NetworkClient("student", {
       roomCode: activeRoom,
       token: session?.accessToken,
+      displayName,
+      clientId: stableId,
     });
     clientRef.current = client;
 
-    const unsubStatus = client.onStatus((isConn) => {
+    const unsubStatus = client.onStatus((isConn, closeCode) => {
       setConnected(isConn);
-      if (!isConn) telemetryRef.current.incrementReconnect();
+      if (!isConn) {
+        telemetryRef.current.incrementReconnect();
+        if (closeCode === 4003) {
+          capturer.stop();
+          setMicState("off");
+          setStudentStatus((prev) => ({
+            ...prev,
+            kicked: true,
+            admitted: false,
+            micAllowed: false,
+          }));
+        }
+      }
     });
 
     const unsubFrame = client.onFrame((header, payload, raw) => {
       telemetryRef.current.recordFrame(header.type, raw.byteLength, header.seq);
 
       switch (header.type) {
+        case EventType.STUDENT_STATUS: {
+          const st = decodeStudentStatus(payload);
+          statusRef.current = st;
+          setStudentStatus(st);
+          if (
+            (!st.micAllowed || st.kicked || !st.admitted) &&
+            capturer.isRunning()
+          ) {
+            capturer.stop();
+            setMicState("off");
+          }
+          break;
+        }
         case EventType.AUDIO_CHUNK: {
           const audio = decodeAudioChunk(payload);
           player.pushFrame(
+            header.timestamp,
+            audio.durationMs,
+            audio.data,
+            audio.codecId,
+          );
+          break;
+        }
+        case EventType.STUDENT_AUDIO: {
+          const audio = decodeStudentAudio(payload);
+          peerPlayer.resetForSpeaker(audio.speakerId);
+          peerPlayer.pushFrame(
             header.timestamp,
             audio.durationMs,
             audio.data,
@@ -718,6 +827,8 @@ export default function StudentPage() {
       window.removeEventListener("touchstart", unlockAudio);
       unsubStatus();
       unsubFrame();
+      capturer.stop();
+      peerPlayer.stop();
       player.stop();
       client.close();
     };
@@ -730,13 +841,48 @@ export default function StudentPage() {
 
   const handleToggleSpeakerMute = () => {
     const player = audioPlayerRef.current;
+    const peerPlayer = peerAudioPlayerRef.current;
     if (!player) return;
     void player.resumeIfSuspended().then((running) => {
       if (running) setAudioSuspended(false);
     });
     const nextMuted = !player.isMuted();
     player.setMuted(nextMuted);
+    peerPlayer?.setMuted(nextMuted);
     setAudioMuted(nextMuted);
+  };
+
+  const handleToggleStudentMic = async () => {
+    if (!studentStatus.micAllowed) return;
+    const capturer = studentCapturerRef.current;
+    if (!capturer) return;
+
+    if (!capturer.isRunning()) {
+      try {
+        await capturer.start();
+        setMicState("live");
+      } catch (err) {
+        alert(
+          err instanceof Error ? err.message : "Microphone permission denied",
+        );
+      }
+      return;
+    }
+
+    const nextMuted = !capturer.isMuted();
+    capturer.setMuted(nextMuted);
+    setMicState(nextMuted ? "muted" : "live");
+  };
+
+  const handleToggleHandRaise = () => {
+    const next = !studentStatus.handRaised;
+    const now = Math.round(performance.now() - studentStartTimeRef.current);
+    clientRef.current?.send(
+      EventType.HAND_RAISE,
+      now,
+      encodeHandRaise({ raised: next }),
+    );
+    setStudentStatus((prev) => ({ ...prev, handRaised: next }));
   };
 
   const handleToggleFullscreen = async () => {
@@ -794,6 +940,10 @@ export default function StudentPage() {
         ? "var(--accent-amber)"
         : "var(--accent-cyan)";
 
+  const isYouSpeaking =
+    Boolean(studentStatus.activeSpeakerId) &&
+    studentStatus.activeSpeakerId === studentStatus.yourId;
+
   return (
     <div className="meeting-shell">
       {/* Top Meeting Header */}
@@ -810,7 +960,13 @@ export default function StudentPage() {
             className={`badge ${connected ? "badge-connected" : "badge-disconnected"}`}
           >
             <span className="status-dot" />
-            {connected ? "Connected" : "Reconnecting"}
+            {studentStatus.kicked
+              ? "Removed"
+              : !studentStatus.admitted
+                ? "Waiting"
+                : connected
+                  ? "Connected"
+                  : "Reconnecting"}
           </span>
         </div>
 
@@ -864,7 +1020,7 @@ export default function StudentPage() {
       </header>
 
       {/* Main Presentation Stage + Collapsible Drawer */}
-      <main className="meeting-main">
+      <main className="meeting-main" style={{ position: "relative" }}>
         <div ref={stageContainerRef} className="stage-container student-stage">
           <div
             className="stage-viewport"
@@ -899,6 +1055,23 @@ export default function StudentPage() {
             </div>
 
             <div className="stage-overlay-topright">
+              {studentStatus.activeSpeakerName && (
+                <span
+                  className="stage-pill-btn"
+                  style={{
+                    borderColor: "rgba(16, 185, 129, 0.55)",
+                    color: "#34d399",
+                    cursor: "default",
+                  }}
+                >
+                  <Mic size={13} />
+                  <span>
+                    {isYouSpeaking
+                      ? "You are speaking"
+                      : `Speaking: ${studentStatus.activeSpeakerName}`}
+                  </span>
+                </span>
+              )}
               {audioSuspended && !audioMuted && (
                 <button
                   type="button"
@@ -940,6 +1113,92 @@ export default function StudentPage() {
               </div>
             )}
           </div>
+
+          {/* Kicked or Waiting Room Overlay */}
+          {(studentStatus.kicked || !studentStatus.admitted) && (
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                backgroundColor: "rgba(9, 13, 22, 0.94)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "1.5rem",
+                zIndex: 30,
+              }}
+            >
+              <div
+                className="card"
+                style={{
+                  maxWidth: "420px",
+                  width: "100%",
+                  textAlign: "center",
+                  marginBottom: 0,
+                }}
+              >
+                <div
+                  className="role-card-icon"
+                  style={{
+                    width: 48,
+                    height: 48,
+                    marginBottom: "0.75rem",
+                    color: studentStatus.kicked
+                      ? "var(--accent-red)"
+                      : "var(--accent-amber)",
+                  }}
+                >
+                  {studentStatus.kicked ? (
+                    <UserX size={24} />
+                  ) : (
+                    <Clock size={24} />
+                  )}
+                </div>
+                <h2 style={{ fontSize: "1.15rem", marginBottom: "0.4rem" }}>
+                  {studentStatus.kicked
+                    ? "Removed from Classroom"
+                    : "Waiting for Host Approval"}
+                </h2>
+                <p
+                  style={{
+                    fontSize: "0.86rem",
+                    color: "var(--text-muted)",
+                    marginBottom: "1.1rem",
+                  }}
+                >
+                  {studentStatus.kicked
+                    ? `The host removed you from ${roomCode}. You can rejoin once the host allows you back.`
+                    : `The host has enabled approval for ${roomCode}. You will enter automatically once admitted.`}
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: "0.6rem",
+                    justifyContent: "center",
+                  }}
+                >
+                  {studentStatus.kicked && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => clientRef.current?.connect()}
+                    >
+                      <RefreshCw size={15} />
+                      <span>Try Rejoining</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void signOut().then(() => router.push("/"))}
+                  >
+                    <ArrowLeft size={15} />
+                    <span>Return to Lobby</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {drawerTab && (
@@ -1151,6 +1410,58 @@ export default function StudentPage() {
           >
             {audioMuted ? <VolumeX size={16} /> : <Volume2 size={16} />}
             <span>{audioMuted ? "Audio Muted" : "Audio Live"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleHandRaise}
+            disabled={!studentStatus.admitted || studentStatus.kicked}
+            className={`dock-btn ${studentStatus.handRaised ? "dock-btn-warn" : ""}`}
+            title="Raise hand to ask a question"
+          >
+            <Hand size={16} />
+            <span>
+              {studentStatus.handRaised ? "Hand Raised" : "Raise Hand"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleStudentMic()}
+            disabled={
+              !studentStatus.micAllowed ||
+              !studentStatus.admitted ||
+              studentStatus.kicked
+            }
+            className={`dock-btn ${
+              !studentStatus.micAllowed
+                ? ""
+                : micState === "live"
+                  ? "dock-btn-live"
+                  : micState === "muted"
+                    ? "dock-btn-warn"
+                    : "dock-btn-active"
+            }`}
+            title={
+              studentStatus.micAllowed
+                ? "Speak to ask the teacher a question (16 kbps Opus)"
+                : "Mic locked — raise hand or wait for host permission"
+            }
+          >
+            {!studentStatus.micAllowed || micState === "muted" ? (
+              <MicOff size={16} />
+            ) : (
+              <Mic size={16} />
+            )}
+            <span>
+              {!studentStatus.micAllowed
+                ? "Mic Locked"
+                : micState === "live"
+                  ? "Mic Live"
+                  : micState === "muted"
+                    ? "Mic Muted"
+                    : "Ask Question"}
+            </span>
           </button>
 
           <button

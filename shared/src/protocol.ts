@@ -16,6 +16,13 @@ import {
   JoinPayload,
   CaptionPayload,
   AiRecapPayload,
+  StudentAudioPayload,
+  HandRaisePayload,
+  ModerationAction,
+  ModerationPayload,
+  ParticipantInfo,
+  RosterUpdatePayload,
+  StudentStatusPayload,
   SlideQuality,
   ToolType,
 } from "./types.js";
@@ -465,20 +472,50 @@ export function decodeAiRecap(buf: Uint8Array): AiRecapPayload {
 
 /**
  * Encodes JOIN handshake payload.
- * Backwards-compatible with 3-byte [role, verHi, verLo] and optional roomCode.
+ * Backwards-compatible with 3-byte [role, verHi, verLo], optional roomCode,
+ * and optional displayName + clientId.
  */
 export function encodeJoin(p: JoinPayload): Uint8Array {
+  const enc = new TextEncoder();
   const roomBytes = p.roomCode
-    ? new TextEncoder().encode(p.roomCode)
+    ? enc.encode(p.roomCode).subarray(0, 255)
     : new Uint8Array(0);
-  const len = roomBytes.byteLength > 0 ? 4 + roomBytes.byteLength : 3;
+  const nameBytes = p.displayName
+    ? enc.encode(p.displayName).subarray(0, 255)
+    : new Uint8Array(0);
+  const idBytes = p.clientId
+    ? enc.encode(p.clientId).subarray(0, 255)
+    : new Uint8Array(0);
+
+  const hasIdentity = nameBytes.byteLength > 0 || idBytes.byteLength > 0;
+  const len = hasIdentity
+    ? 4 + roomBytes.byteLength + 1 + nameBytes.byteLength + 1 + idBytes.byteLength
+    : roomBytes.byteLength > 0
+      ? 4 + roomBytes.byteLength
+      : 3;
+
   const buf = new Uint8Array(len);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   view.setUint8(0, p.role === "teacher" ? 1 : 0);
   view.setUint16(1, p.clientVersion, false);
-  if (roomBytes.byteLength > 0) {
-    view.setUint8(3, Math.min(255, roomBytes.byteLength));
-    buf.set(roomBytes.subarray(0, 255), 4);
+
+  if (len > 3) {
+    view.setUint8(3, roomBytes.byteLength);
+    if (roomBytes.byteLength > 0) {
+      buf.set(roomBytes, 4);
+    }
+    if (hasIdentity) {
+      let offset = 4 + roomBytes.byteLength;
+      buf[offset++] = nameBytes.byteLength;
+      if (nameBytes.byteLength > 0) {
+        buf.set(nameBytes, offset);
+        offset += nameBytes.byteLength;
+      }
+      buf[offset++] = idBytes.byteLength;
+      if (idBytes.byteLength > 0) {
+        buf.set(idBytes, offset);
+      }
+    }
   }
   return buf;
 }
@@ -489,16 +526,275 @@ export function encodeJoin(p: JoinPayload): Uint8Array {
 export function decodeJoin(buf: Uint8Array): JoinPayload {
   if (buf.byteLength < 3) throw new Error("Join payload too short");
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const dec = new TextDecoder();
   const role = view.getUint8(0) === 1 ? "teacher" : "student";
   const clientVersion = view.getUint16(1, false);
   let roomCode: string | undefined;
+  let offset = 3;
   if (buf.byteLength >= 4) {
     const roomLen = view.getUint8(3);
-    if (roomLen > 0 && buf.byteLength >= 4 + roomLen) {
-      roomCode = new TextDecoder().decode(buf.subarray(4, 4 + roomLen));
+    offset = 4;
+    if (roomLen > 0 && buf.byteLength >= offset + roomLen) {
+      roomCode = dec.decode(buf.subarray(offset, offset + roomLen));
+      offset += roomLen;
     }
   }
-  return { role, clientVersion, roomCode };
+
+  const res: JoinPayload = { role, clientVersion, roomCode };
+  if (offset < buf.byteLength) {
+    const nameLen = buf[offset++];
+    if (nameLen > 0 && buf.byteLength >= offset + nameLen) {
+      res.displayName = dec.decode(buf.subarray(offset, offset + nameLen));
+      offset += nameLen;
+    }
+    if (offset < buf.byteLength) {
+      const idLen = buf[offset++];
+      if (idLen > 0 && buf.byteLength >= offset + idLen) {
+        res.clientId = dec.decode(buf.subarray(offset, offset + idLen));
+      }
+    }
+  }
+  return res;
+}
+
+/**
+ * Encodes STUDENT_AUDIO payload: [codecId:1B][durationMs:1B][speakerIdLen:1B][speakerId][opusData]
+ */
+export function encodeStudentAudio(p: StudentAudioPayload): Uint8Array {
+  const idBytes = new TextEncoder().encode(p.speakerId).subarray(0, 255);
+  const buf = new Uint8Array(3 + idBytes.byteLength + p.data.byteLength);
+  buf[0] = p.codecId & 0xff;
+  buf[1] = p.durationMs & 0xff;
+  buf[2] = idBytes.byteLength;
+  if (idBytes.byteLength > 0) buf.set(idBytes, 3);
+  if (p.data.byteLength > 0) buf.set(p.data, 3 + idBytes.byteLength);
+  return buf;
+}
+
+/**
+ * Decodes STUDENT_AUDIO payload.
+ */
+export function decodeStudentAudio(buf: Uint8Array): StudentAudioPayload {
+  if (buf.byteLength < 3) throw new Error("StudentAudio payload too short");
+  const codecId = buf[0];
+  const durationMs = buf[1];
+  const idLen = buf[2];
+  if (buf.byteLength < 3 + idLen) {
+    throw new Error("StudentAudio speakerId truncated");
+  }
+  const speakerId = new TextDecoder().decode(buf.subarray(3, 3 + idLen));
+  return {
+    codecId,
+    durationMs,
+    speakerId,
+    data: buf.subarray(3 + idLen),
+  };
+}
+
+/**
+ * Encodes HAND_RAISE payload (1 byte).
+ */
+export function encodeHandRaise(p: HandRaisePayload): Uint8Array {
+  return new Uint8Array([p.raised ? 1 : 0]);
+}
+
+/**
+ * Decodes HAND_RAISE payload.
+ */
+export function decodeHandRaise(buf: Uint8Array): HandRaisePayload {
+  if (buf.byteLength < 1) throw new Error("HandRaise payload too short");
+  return { raised: buf[0] === 1 };
+}
+
+/**
+ * Encodes MODERATION command: [action:1B][enabled:1B][targetIdLen:1B][targetId]
+ */
+export function encodeModeration(p: ModerationPayload): Uint8Array {
+  const idBytes = new TextEncoder().encode(p.targetId).subarray(0, 255);
+  const buf = new Uint8Array(3 + idBytes.byteLength);
+  buf[0] = p.action & 0xff;
+  buf[1] = p.enabled ? 1 : 0;
+  buf[2] = idBytes.byteLength;
+  if (idBytes.byteLength > 0) buf.set(idBytes, 3);
+  return buf;
+}
+
+/**
+ * Decodes MODERATION command.
+ */
+export function decodeModeration(buf: Uint8Array): ModerationPayload {
+  if (buf.byteLength < 3) throw new Error("Moderation payload too short");
+  const action = buf[0] as ModerationAction;
+  const enabled = buf[1] === 1;
+  const idLen = buf[2];
+  if (buf.byteLength < 3 + idLen) {
+    throw new Error("Moderation targetId truncated");
+  }
+  const targetId = new TextDecoder().decode(buf.subarray(3, 3 + idLen));
+  return { action, targetId, enabled };
+}
+
+/**
+ * Encodes ROSTER_UPDATE payload sent to teacher.
+ */
+export function encodeRosterUpdate(p: RosterUpdatePayload): Uint8Array {
+  const enc = new TextEncoder();
+  const activeBytes = enc.encode(p.activeSpeakerId).subarray(0, 255);
+  const encodedEntries = p.participants.map((u) => {
+    const idBytes = enc.encode(u.id).subarray(0, 255);
+    const nameBytes = enc.encode(u.name).subarray(0, 255);
+    const flags =
+      (u.micAllowed ? 1 : 0) |
+      (u.handRaised ? 2 : 0) |
+      (u.admitted ? 4 : 0) |
+      (u.speaking ? 8 : 0) |
+      (u.kicked ? 16 : 0);
+    return { idBytes, nameBytes, flags };
+  });
+
+  let totalLen = 5 + activeBytes.byteLength;
+  for (const e of encodedEntries) {
+    totalLen += 3 + e.idBytes.byteLength + e.nameBytes.byteLength;
+  }
+
+  const buf = new Uint8Array(totalLen);
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  buf[0] = (p.allowAllMics ? 1 : 0) | (p.requireApproval ? 2 : 0);
+  buf[1] = activeBytes.byteLength;
+  let offset = 2;
+  if (activeBytes.byteLength > 0) {
+    buf.set(activeBytes, offset);
+    offset += activeBytes.byteLength;
+  }
+  view.setUint16(offset, encodedEntries.length, false);
+  offset += 2;
+  // Reserve 1 byte version/reserved = 0 for clean alignment
+  buf[offset++] = 0;
+
+  for (const e of encodedEntries) {
+    buf[offset++] = e.idBytes.byteLength;
+    if (e.idBytes.byteLength > 0) {
+      buf.set(e.idBytes, offset);
+      offset += e.idBytes.byteLength;
+    }
+    buf[offset++] = e.nameBytes.byteLength;
+    if (e.nameBytes.byteLength > 0) {
+      buf.set(e.nameBytes, offset);
+      offset += e.nameBytes.byteLength;
+    }
+    buf[offset++] = e.flags;
+  }
+  return buf;
+}
+
+/**
+ * Decodes ROSTER_UPDATE payload.
+ */
+export function decodeRosterUpdate(buf: Uint8Array): RosterUpdatePayload {
+  if (buf.byteLength < 5) throw new Error("RosterUpdate payload too short");
+  const dec = new TextDecoder();
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const roomFlags = buf[0];
+  const allowAllMics = (roomFlags & 1) !== 0;
+  const requireApproval = (roomFlags & 2) !== 0;
+  const activeLen = buf[1];
+  let offset = 2;
+  const activeSpeakerId =
+    activeLen > 0 ? dec.decode(buf.subarray(offset, offset + activeLen)) : "";
+  offset += activeLen;
+
+  const count = view.getUint16(offset, false);
+  offset += 2;
+  offset += 1; // reserved
+
+  const participants: ParticipantInfo[] = [];
+  for (let i = 0; i < count && offset < buf.byteLength; i++) {
+    const idLen = buf[offset++];
+    const id = dec.decode(buf.subarray(offset, offset + idLen));
+    offset += idLen;
+    const nameLen = buf[offset++];
+    const name = dec.decode(buf.subarray(offset, offset + nameLen));
+    offset += nameLen;
+    const flags = buf[offset++];
+    participants.push({
+      id,
+      name,
+      micAllowed: (flags & 1) !== 0,
+      handRaised: (flags & 2) !== 0,
+      admitted: (flags & 4) !== 0,
+      speaking: (flags & 8) !== 0,
+      kicked: (flags & 16) !== 0,
+    });
+  }
+
+  return { allowAllMics, requireApproval, activeSpeakerId, participants };
+}
+
+/**
+ * Encodes STUDENT_STATUS payload sent to an individual student.
+ */
+export function encodeStudentStatus(p: StudentStatusPayload): Uint8Array {
+  const enc = new TextEncoder();
+  const yourIdBytes = enc.encode(p.yourId).subarray(0, 255);
+  const spIdBytes = enc.encode(p.activeSpeakerId).subarray(0, 255);
+  const spNameBytes = enc.encode(p.activeSpeakerName).subarray(0, 255);
+
+  const buf = new Uint8Array(
+    4 + yourIdBytes.byteLength + spIdBytes.byteLength + spNameBytes.byteLength,
+  );
+  const flags =
+    (p.admitted ? 1 : 0) |
+    (p.kicked ? 2 : 0) |
+    (p.micAllowed ? 4 : 0) |
+    (p.allowAllMics ? 8 : 0) |
+    (p.handRaised ? 16 : 0);
+
+  let offset = 0;
+  buf[offset++] = flags;
+  buf[offset++] = yourIdBytes.byteLength;
+  if (yourIdBytes.byteLength > 0) {
+    buf.set(yourIdBytes, offset);
+    offset += yourIdBytes.byteLength;
+  }
+  buf[offset++] = spIdBytes.byteLength;
+  if (spIdBytes.byteLength > 0) {
+    buf.set(spIdBytes, offset);
+    offset += spIdBytes.byteLength;
+  }
+  buf[offset++] = spNameBytes.byteLength;
+  if (spNameBytes.byteLength > 0) {
+    buf.set(spNameBytes, offset);
+  }
+  return buf;
+}
+
+/**
+ * Decodes STUDENT_STATUS payload.
+ */
+export function decodeStudentStatus(buf: Uint8Array): StudentStatusPayload {
+  if (buf.byteLength < 4) throw new Error("StudentStatus payload too short");
+  const dec = new TextDecoder();
+  let offset = 0;
+  const flags = buf[offset++];
+  const yourIdLen = buf[offset++];
+  const yourId = dec.decode(buf.subarray(offset, offset + yourIdLen));
+  offset += yourIdLen;
+  const spIdLen = buf[offset++];
+  const activeSpeakerId = dec.decode(buf.subarray(offset, offset + spIdLen));
+  offset += spIdLen;
+  const spNameLen = buf[offset++];
+  const activeSpeakerName = dec.decode(buf.subarray(offset, offset + spNameLen));
+
+  return {
+    yourId,
+    admitted: (flags & 1) !== 0,
+    kicked: (flags & 2) !== 0,
+    micAllowed: (flags & 4) !== 0,
+    allowAllMics: (flags & 8) !== 0,
+    handRaised: (flags & 16) !== 0,
+    activeSpeakerId,
+    activeSpeakerName,
+  };
 }
 
 /**

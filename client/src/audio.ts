@@ -406,11 +406,14 @@ interface PendingDecodeMeta {
   durationMs: number;
 }
 
+const registeredPlayoutWorklets = new WeakMap<AudioContext, Promise<void>>();
+
 /**
- * Student Opus decoder + 250ms ring-buffer AudioWorklet playout acting as lecture Master Clock.
+ * Opus decoder + 250ms ring-buffer AudioWorklet playout acting as lecture Master Clock.
  */
 export class AudioPlayoutEngine {
   private ctx: AudioContext | null = null;
+  private ownsCtx = true;
   private decoder: AudioDecoder | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private workletUrl: string | null = null;
@@ -430,9 +433,29 @@ export class AudioPlayoutEngine {
   private lastEnqueuedTeacherTs = -1;
   private decodeTimestampUs = 0;
   private lastAudioArrivalMs = 0;
+  private currentSpeakerId = "";
 
   constructor(targetBufferMs = 250) {
     this.targetBufferMs = targetBufferMs;
+  }
+
+  public getAudioContext(): AudioContext | null {
+    return this.ctx;
+  }
+
+  public resetForSpeaker(speakerId: string): void {
+    if (this.currentSpeakerId === speakerId) return;
+    this.currentSpeakerId = speakerId;
+    this.lastEnqueuedTeacherTs = -1;
+    this.pendingMeta.length = 0;
+    if (this.decoder && this.decoder.state !== "closed") {
+      try {
+        this.decoder.close();
+      } catch {
+        // ignore
+      }
+      this.initDecoder();
+    }
   }
 
   public static isSupported(): boolean {
@@ -461,7 +484,7 @@ export class AudioPlayoutEngine {
     );
   }
 
-  public async enable(): Promise<void> {
+  public async enable(sharedCtx?: AudioContext): Promise<void> {
     if (!AudioPlayoutEngine.isSupported()) {
       throw new Error(
         "WebCodecs AudioDecoder is not supported in this browser.",
@@ -469,21 +492,32 @@ export class AudioPlayoutEngine {
     }
 
     if (!this.ctx) {
-      try {
-        this.ctx = new AudioContext({ sampleRate: 48000 });
-      } catch {
-        this.ctx = new AudioContext();
+      if (sharedCtx) {
+        this.ctx = sharedCtx;
+        this.ownsCtx = false;
+      } else {
+        this.ownsCtx = true;
+        try {
+          this.ctx = new AudioContext({ sampleRate: 48000 });
+        } catch {
+          this.ctx = new AudioContext();
+        }
       }
       this.actualSampleRate = this.ctx.sampleRate;
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.muted ? 0 : 1;
       this.gainNode.connect(this.ctx.destination);
 
-      const blob = new Blob([PLAYOUT_WORKLET_SOURCE], {
-        type: "application/javascript",
-      });
-      this.workletUrl = URL.createObjectURL(blob);
-      await this.ctx.audioWorklet.addModule(this.workletUrl);
+      let modulePromise = registeredPlayoutWorklets.get(this.ctx);
+      if (!modulePromise) {
+        const blob = new Blob([PLAYOUT_WORKLET_SOURCE], {
+          type: "application/javascript",
+        });
+        this.workletUrl = URL.createObjectURL(blob);
+        modulePromise = this.ctx.audioWorklet.addModule(this.workletUrl);
+        registeredPlayoutWorklets.set(this.ctx, modulePromise);
+      }
+      await modulePromise;
 
       const targetBufferSamples = Math.round(
         (this.actualSampleRate * this.targetBufferMs) / 1000,
@@ -689,7 +723,9 @@ export class AudioPlayoutEngine {
     }
     this.decoder = null;
     if (this.ctx) {
-      void this.ctx.close();
+      if (this.ownsCtx) {
+        void this.ctx.close();
+      }
       this.ctx = null;
     }
     if (this.workletUrl) {

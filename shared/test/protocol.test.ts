@@ -38,6 +38,17 @@ import {
   decodeCaption,
   encodeAiRecap,
   decodeAiRecap,
+  encodeStudentAudio,
+  decodeStudentAudio,
+  encodeHandRaise,
+  decodeHandRaise,
+  encodeModeration,
+  decodeModeration,
+  encodeRosterUpdate,
+  decodeRosterUpdate,
+  encodeStudentStatus,
+  decodeStudentStatus,
+  ModerationAction,
   AUDIO_CODEC_SILENT,
   simplifyRDP,
   perpendicularDistance,
@@ -213,6 +224,96 @@ describe("Telemetry & Sync Codecs", () => {
       clientVersion: 100,
       roomCode: undefined,
     });
+
+    const joinWithIdentity = decodeJoin(
+      encodeJoin({
+        role: "student",
+        clientVersion: 100,
+        roomCode: "room-101",
+        displayName: "Alex Rivera",
+        clientId: "stu-42",
+      }),
+    );
+    assert.deepStrictEqual(joinWithIdentity, {
+      role: "student",
+      clientVersion: 100,
+      roomCode: "room-101",
+      displayName: "Alex Rivera",
+      clientId: "stu-42",
+    });
+  });
+
+  it("should round-trip STUDENT_AUDIO, HAND_RAISE, MODERATION, ROSTER_UPDATE, and STUDENT_STATUS", () => {
+    const opus = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+    const stAudio = decodeStudentAudio(
+      encodeStudentAudio({
+        codecId: 0,
+        durationMs: 40,
+        speakerId: "stu-42",
+        data: opus,
+      }),
+    );
+    assert.strictEqual(stAudio.codecId, 0);
+    assert.strictEqual(stAudio.durationMs, 40);
+    assert.strictEqual(stAudio.speakerId, "stu-42");
+    assert.deepStrictEqual(stAudio.data, opus);
+
+    assert.deepStrictEqual(
+      decodeHandRaise(encodeHandRaise({ raised: true })),
+      { raised: true },
+    );
+
+    const mod = {
+      action: ModerationAction.ALLOW_MIC_ONE,
+      targetId: "stu-42",
+      enabled: true,
+    };
+    assert.deepStrictEqual(decodeModeration(encodeModeration(mod)), mod);
+
+    const roster = {
+      allowAllMics: false,
+      requireApproval: true,
+      activeSpeakerId: "stu-42",
+      participants: [
+        {
+          id: "stu-42",
+          name: "Alex Rivera",
+          micAllowed: true,
+          handRaised: true,
+          admitted: true,
+          speaking: true,
+          kicked: false,
+        },
+        {
+          id: "stu-99",
+          name: "Sam Lee",
+          micAllowed: false,
+          handRaised: false,
+          admitted: false,
+          speaking: false,
+          kicked: true,
+        },
+      ],
+    };
+    assert.deepStrictEqual(
+      decodeRosterUpdate(encodeRosterUpdate(roster)),
+      roster,
+    );
+
+    const status = {
+      yourId: "stu-42",
+      admitted: true,
+      kicked: false,
+      micAllowed: true,
+      allowAllMics: false,
+      handRaised: true,
+      activeSpeakerId: "stu-42",
+      activeSpeakerName: "Alex Rivera",
+    };
+    assert.deepStrictEqual(
+      decodeStudentStatus(encodeStudentStatus(status)),
+      status,
+    );
   });
 });
 

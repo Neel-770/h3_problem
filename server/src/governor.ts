@@ -67,6 +67,7 @@ export class BandwidthGovernor {
   public static getPriority(type: EventType): PriorityLevel {
     switch (type) {
       case EventType.AUDIO_CHUNK:
+      case EventType.STUDENT_AUDIO:
         return 0;
       case EventType.SLIDE_CHANGE:
       case EventType.CLEAR:
@@ -75,6 +76,10 @@ export class BandwidthGovernor {
       case EventType.SNAPSHOT:
       case EventType.CAPTION:
       case EventType.AI_RECAP:
+      case EventType.HAND_RAISE:
+      case EventType.MODERATION:
+      case EventType.ROSTER_UPDATE:
+      case EventType.STUDENT_STATUS:
         return 1;
       case EventType.STROKE_START:
       case EventType.STROKE_POINTS:

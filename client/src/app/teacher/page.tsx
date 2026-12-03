@@ -26,6 +26,13 @@ import {
   Terminal,
   PhoneOff,
   X,
+  Users,
+  Hand,
+  UserCheck,
+  UserX,
+  Volume2,
+  Lock,
+  Unlock,
 } from "lucide-react";
 import {
   EventType,
@@ -36,6 +43,9 @@ import {
   DEFAULT_CONFIG,
   LOW_BANDWIDTH_32K_CONFIG,
   TelemetryMetrics,
+  ModerationAction,
+  ParticipantInfo,
+  RosterUpdatePayload,
   updateActiveConfig,
   encodeStrokeStart,
   encodeDeltaPoints,
@@ -44,10 +54,13 @@ import {
   encodeSlideChange,
   encodeSlideData,
   encodeAudioChunk,
+  encodeModeration,
+  decodeRosterUpdate,
+  decodeStudentAudio,
 } from "@lowcast/shared";
 import { NetworkClient } from "@/network";
 import { TelemetryTracker } from "@/telemetry";
-import { AudioCapturer } from "@/audio";
+import { AudioCapturer, AudioPlayoutEngine } from "@/audio";
 import {
   SlidePage,
   processImageFile,
@@ -130,10 +143,18 @@ export default function TeacherPage() {
   const [activeToolId, setActiveToolId] = useState<string>("black");
   const [strokeWidth, setStrokeWidth] = useState(4);
   const [micState, setMicState] = useState<"off" | "live" | "muted">("off");
-  const [showLogs, setShowLogs] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<"participants" | "logs" | null>(
+    null,
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [logs, setLogs] = useState<LogItem[]>([]);
+  const [roster, setRoster] = useState<RosterUpdatePayload>({
+    allowAllMics: false,
+    requireApproval: false,
+    activeSpeakerId: "",
+    participants: [],
+  });
   const [metrics, setMetrics] = useState<TelemetryMetrics>({
     audioKbps: 0,
     inkKbps: 0,
@@ -154,6 +175,7 @@ export default function TeacherPage() {
   const clientRef = useRef<NetworkClient | null>(null);
   const telemetryRef = useRef<TelemetryTracker>(new TelemetryTracker());
   const audioCapturerRef = useRef<AudioCapturer | null>(null);
+  const studentAudioPlayerRef = useRef<AudioPlayoutEngine | null>(null);
   const lectureStartTimeRef = useRef<number>(0);
 
   // Mutable lecture state refs
@@ -437,11 +459,10 @@ export default function TeacherPage() {
 
     const session = getCurrentSession();
     const activeRoom = session?.user?.roomCode || "room-101";
+    const displayName = session?.user?.name || "Prof. Elena Vance";
     roomCodeRef.current = activeRoom;
     setRoomCode(activeRoom);
-    if (session?.user) {
-      setUserName(session.user.name);
-    }
+    setUserName(displayName);
 
     const slideCanvas = slideCanvasRef.current;
     const slideCtx = slideCanvas?.getContext("2d");
@@ -461,9 +482,41 @@ export default function TeacherPage() {
     const client = new NetworkClient("teacher", {
       roomCode: activeRoom,
       token: session?.accessToken,
+      displayName,
+      clientId: session?.user?.id,
     });
     clientRef.current = client;
     const unsubStatus = client.onStatus((isConn) => setConnected(isConn));
+
+    // Teacher audio player so host can hear student questions
+    const studentPlayer = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
+    studentAudioPlayerRef.current = studentPlayer;
+    void studentPlayer.enable().catch(() => {});
+
+    const unlockTeacherSpeaker = () => {
+      void studentPlayer.resumeIfSuspended();
+    };
+    window.addEventListener("pointerdown", unlockTeacherSpeaker, {
+      passive: true,
+    });
+    window.addEventListener("keydown", unlockTeacherSpeaker, { passive: true });
+
+    const unsubFrame = client.onFrame((header, payload) => {
+      if (header.type === EventType.ROSTER_UPDATE) {
+        setRoster(decodeRosterUpdate(payload));
+        return;
+      }
+      if (header.type === EventType.STUDENT_AUDIO) {
+        const audio = decodeStudentAudio(payload);
+        studentPlayer.resetForSpeaker(audio.speakerId);
+        studentPlayer.pushFrame(
+          header.timestamp,
+          audio.durationMs,
+          audio.data,
+          audio.codecId,
+        );
+      }
+    });
 
     const capturer = new AudioCapturer(
       ActiveConfig.audioBitrateBps,
@@ -516,14 +569,28 @@ export default function TeacherPage() {
 
     return () => {
       unsubStatus();
+      unsubFrame();
+      window.removeEventListener("pointerdown", unlockTeacherSpeaker);
+      window.removeEventListener("keydown", unlockTeacherSpeaker);
       window.clearInterval(telemetryInterval);
       if (inkBatchTimerRef.current)
         window.clearInterval(inkBatchTimerRef.current);
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      studentPlayer.stop();
       capturer.stop();
       client.close();
     };
   }, [activateSlide, logActivity]);
+
+  const sendModeration = (
+    action: ModerationAction,
+    targetId: string,
+    enabled: boolean,
+  ) => {
+    const now = Math.round(performance.now() - lectureStartTimeRef.current);
+    const payload = encodeModeration({ action, targetId, enabled });
+    clientRef.current?.send(EventType.MODERATION, now, payload);
+  };
 
   const flushInkBatch = useCallback(() => {
     const stroke = activeStrokeRef.current;
@@ -857,6 +924,19 @@ export default function TeacherPage() {
     }
   };
 
+  const activeStudents = roster.participants.filter(
+    (p: ParticipantInfo) => p.admitted && !p.kicked,
+  );
+  const waitingOrKicked = roster.participants.filter(
+    (p: ParticipantInfo) => !p.admitted || p.kicked,
+  );
+  const speakingStudent = roster.participants.find(
+    (p: ParticipantInfo) => p.speaking,
+  );
+  const needsAttention = roster.participants.some(
+    (p: ParticipantInfo) => p.handRaised || (!p.admitted && !p.kicked),
+  );
+
   return (
     <div className="meeting-shell">
       {/* Top Studio Header */}
@@ -916,10 +996,9 @@ export default function TeacherPage() {
         </div>
       </header>
 
-      {/* Main Stage + Optional Dispatch Drawer */}
+      {/* Main Stage + Collapsible Drawer */}
       <main className="meeting-main">
         <div ref={stageContainerRef} className="stage-container">
-          {/* Compact Annotation & Slide Bar (kept inside fullscreen container) */}
           <div className="teacher-toolbar">
             <div
               style={{
@@ -989,6 +1068,15 @@ export default function TeacherPage() {
             <div
               style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}
             >
+              {speakingStudent && (
+                <span
+                  className="badge badge-connected"
+                  style={{ textTransform: "none" }}
+                >
+                  <Volume2 size={12} />
+                  <span>{speakingStudent.name}</span>
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => activateSlide(currentSlideIndexRef.current - 1)}
@@ -1097,35 +1185,315 @@ export default function TeacherPage() {
           </div>
         </div>
 
-        {showLogs && (
+        {drawerTab && (
           <aside className="meeting-drawer">
             <div className="drawer-header">
               <div
                 style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}
               >
-                <Terminal size={15} style={{ color: "var(--accent-cyan)" }} />
-                <span>Dispatch Log</span>
+                {drawerTab === "participants" ? (
+                  <>
+                    <Users size={15} style={{ color: "var(--accent-cyan)" }} />
+                    <span>Participants ({activeStudents.length})</span>
+                  </>
+                ) : (
+                  <>
+                    <Terminal
+                      size={15}
+                      style={{ color: "var(--accent-cyan)" }}
+                    />
+                    <span>Dispatch Log</span>
+                  </>
+                )}
               </div>
               <button
                 type="button"
                 className="icon-close-btn"
-                onClick={() => setShowLogs(false)}
-                aria-label="Close dispatch log"
+                onClick={() => setDrawerTab(null)}
+                aria-label="Close side panel"
               >
                 <X size={16} />
               </button>
             </div>
-            <div className="drawer-body">
-              <div className="log-box">
-                {logs.map((item) => (
-                  <div key={item.id} className="log-entry">
-                    <span className="log-time">[{item.time}]</span>
-                    <span className="log-type">{item.type}</span>
-                    <span className="log-info">{item.detail}</span>
-                  </div>
-                ))}
-              </div>
+
+            <div className="drawer-tabs">
+              <button
+                type="button"
+                className={`drawer-tab ${drawerTab === "participants" ? "active" : ""}`}
+                onClick={() => setDrawerTab("participants")}
+              >
+                <Users size={14} />
+                <span>People ({activeStudents.length})</span>
+              </button>
+              <button
+                type="button"
+                className={`drawer-tab ${drawerTab === "logs" ? "active" : ""}`}
+                onClick={() => setDrawerTab("logs")}
+              >
+                <Terminal size={14} />
+                <span>Logs</span>
+              </button>
             </div>
+
+            {drawerTab === "participants" ? (
+              <div className="drawer-body">
+                {/* Room-wide Permission Toggles */}
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "0.45rem",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      sendModeration(
+                        ModerationAction.ALLOW_MIC_ALL,
+                        "",
+                        !roster.allowAllMics,
+                      )
+                    }
+                    className={`tool-btn ${roster.allowAllMics ? "active" : ""}`}
+                    style={{
+                      justifyContent: "space-between",
+                      padding: "0.48rem 0.65rem",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.4rem",
+                      }}
+                    >
+                      {roster.allowAllMics ? (
+                        <Mic size={14} />
+                      ) : (
+                        <MicOff size={14} />
+                      )}
+                      <span>Allow All Student Mics</span>
+                    </span>
+                    <span>{roster.allowAllMics ? "ON" : "OFF"}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      sendModeration(
+                        ModerationAction.SET_ADMISSION_MODE,
+                        "",
+                        !roster.requireApproval,
+                      )
+                    }
+                    className={`tool-btn ${roster.requireApproval ? "active" : ""}`}
+                    style={{
+                      justifyContent: "space-between",
+                      padding: "0.48rem 0.65rem",
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.4rem",
+                      }}
+                    >
+                      {roster.requireApproval ? (
+                        <Lock size={14} />
+                      ) : (
+                        <Unlock size={14} />
+                      )}
+                      <span>Require Host Approval</span>
+                    </span>
+                    <span>{roster.requireApproval ? "ON" : "OFF"}</span>
+                  </button>
+                </div>
+
+                {/* Waiting / Removed List */}
+                {waitingOrKicked.length > 0 && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.4rem",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "0.74rem",
+                        fontWeight: 600,
+                        color: "var(--text-muted)",
+                        textTransform: "uppercase",
+                      }}
+                    >
+                      Waiting / Removed ({waitingOrKicked.length})
+                    </div>
+                    {waitingOrKicked.map((p) => (
+                      <div key={p.id} className="participant-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="participant-name">{p.name}</div>
+                          <div
+                            style={{
+                              fontSize: "0.7rem",
+                              color: p.kicked ? "#f87171" : "#fbbf24",
+                            }}
+                          >
+                            {p.kicked ? "Removed" : "Waiting to join"}
+                          </div>
+                        </div>
+                        <div className="participant-actions">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendModeration(
+                                ModerationAction.ALLOW_STUDENT,
+                                p.id,
+                                true,
+                              )
+                            }
+                            className="mini-icon-btn active"
+                            title="Allow student into room"
+                          >
+                            <UserCheck size={13} />
+                            <span>Allow</span>
+                          </button>
+                          {!p.kicked && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                sendModeration(
+                                  ModerationAction.KICK_STUDENT,
+                                  p.id,
+                                  true,
+                                )
+                              }
+                              className="mini-icon-btn danger"
+                              title="Deny / Remove student"
+                            >
+                              <UserX size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Active Students */}
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "0.4rem",
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: "0.74rem",
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    In Classroom ({activeStudents.length})
+                  </div>
+                  {activeStudents.length === 0 ? (
+                    <div
+                      style={{
+                        fontSize: "0.8rem",
+                        color: "var(--text-muted)",
+                        padding: "0.6rem",
+                        border: "1px dashed var(--border-color)",
+                        borderRadius: "0.45rem",
+                      }}
+                    >
+                      No students connected in {roomCode} yet.
+                    </div>
+                  ) : (
+                    activeStudents.map((p) => (
+                      <div key={p.id} className="participant-row">
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "0.4rem",
+                            minWidth: 0,
+                          }}
+                        >
+                          <span className="participant-name">{p.name}</span>
+                          {p.handRaised && (
+                            <Hand
+                              size={13}
+                              style={{
+                                color: "var(--accent-amber)",
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
+                          {p.speaking && (
+                            <Volume2
+                              size={13}
+                              style={{ color: "#34d399", flexShrink: 0 }}
+                            />
+                          )}
+                        </div>
+                        <div className="participant-actions">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendModeration(
+                                ModerationAction.ALLOW_MIC_ONE,
+                                p.id,
+                                !p.micAllowed,
+                              )
+                            }
+                            className={`mini-icon-btn ${p.micAllowed ? "active" : ""}`}
+                            title={
+                              p.micAllowed
+                                ? "Revoke student mic"
+                                : "Allow student mic"
+                            }
+                          >
+                            {p.micAllowed ? (
+                              <Mic size={13} />
+                            ) : (
+                              <MicOff size={13} />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              sendModeration(
+                                ModerationAction.KICK_STUDENT,
+                                p.id,
+                                true,
+                              )
+                            }
+                            className="mini-icon-btn danger"
+                            title="Kick student"
+                          >
+                            <UserX size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="drawer-body">
+                <div className="log-box">
+                  {logs.map((item) => (
+                    <div key={item.id} className="log-entry">
+                      <span className="log-time">[{item.time}]</span>
+                      <span className="log-type">{item.type}</span>
+                      <span className="log-info">{item.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </aside>
         )}
       </main>
@@ -1193,8 +1561,23 @@ export default function TeacherPage() {
 
           <button
             type="button"
-            onClick={() => setShowLogs((v) => !v)}
-            className={`dock-btn ${showLogs ? "dock-btn-active" : ""}`}
+            onClick={() =>
+              setDrawerTab((v) =>
+                v === "participants" ? null : "participants",
+              )
+            }
+            className={`dock-btn ${drawerTab === "participants" ? "dock-btn-active" : ""}`}
+            title="Manage students & mic permissions"
+          >
+            <Users size={16} />
+            <span>People ({activeStudents.length})</span>
+            {needsAttention && <span className="unread-dot" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDrawerTab((v) => (v === "logs" ? null : "logs"))}
+            className={`dock-btn ${drawerTab === "logs" ? "dock-btn-active" : ""}`}
             title="Toggle Dispatch Log"
           >
             <Terminal size={16} />
