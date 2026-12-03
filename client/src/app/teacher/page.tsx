@@ -184,7 +184,10 @@ export default function TeacherPage() {
   const slideStrokesRef = useRef<Map<number, ActiveStroke[]>>(new Map());
   const transmittedQualitiesRef = useRef<Set<string>>(new Set());
   const isTrickleLoopRunningRef = useRef(false);
+  const pendingTrickleRef = useRef(false);
+  const deckGenerationRef = useRef(0);
   const trickleWakeRef = useRef<(() => void) | null>(null);
+  const lastVoiceSentAtRef = useRef<number>(0);
   const roomCodeRef = useRef("room-101");
   const logIdRef = useRef(1);
 
@@ -214,8 +217,11 @@ export default function TeacherPage() {
   const debouncedSaveSession = useCallback(() => {
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
+      const compactSlides = slidesRef.current.map(
+        ({ localWebP: _drop, ...rest }) => rest,
+      );
       void saveSession({
-        slides: slidesRef.current,
+        slides: compactSlides,
         currentSlideIndex: currentSlideIndexRef.current,
         slideStrokes: Array.from(slideStrokesRef.current.entries()),
       });
@@ -241,6 +247,8 @@ export default function TeacherPage() {
         if (currentSlideIndexRef.current === expectedSlideIndex) {
           ctx.fillStyle = "#ffffff";
           ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         }
         URL.revokeObjectURL(url);
@@ -251,8 +259,12 @@ export default function TeacherPage() {
   );
 
   const runSlideTrickleLoop = useCallback(async () => {
-    if (isTrickleLoopRunningRef.current) return;
+    if (isTrickleLoopRunningRef.current) {
+      pendingTrickleRef.current = true;
+      return;
+    }
     isTrickleLoopRunningRef.current = true;
+    const myGen = deckGenerationRef.current;
 
     const getNextTask = (): {
       slide: SlidePage;
@@ -299,14 +311,27 @@ export default function TeacherPage() {
           };
         });
 
-      const chunkSize = 1024;
-      while (slidesRef.current.length > 0 && clientRef.current) {
+      while (
+        slidesRef.current.length > 0 &&
+        clientRef.current &&
+        deckGenerationRef.current === myGen
+      ) {
         const task = getNextTask();
         if (!task) {
           break;
         }
 
         const { slide, quality } = task;
+        // Skip redundant PREVIEW if FULL slide is already small (<= 24 KB -> arrives in ~3s directly!)
+        if (
+          quality === SlideQuality.PREVIEW &&
+          slide.fullWebP.byteLength <= 24_000
+        ) {
+          transmittedQualitiesRef.current.add(
+            `${slide.index}-${SlideQuality.PREVIEW}`,
+          );
+          continue;
+        }
         const dataBytes =
           quality === SlideQuality.PREVIEW ? slide.previewWebP : slide.fullWebP;
         if (!dataBytes || dataBytes.byteLength === 0) {
@@ -314,6 +339,8 @@ export default function TeacherPage() {
           continue;
         }
 
+        const chunkSize =
+          ActiveConfig.totalBandwidthCapBps <= 32_000 ? 900 : 1400;
         const chunks = chunkSlideData(
           slide.index,
           quality,
@@ -331,6 +358,7 @@ export default function TeacherPage() {
         for (const chunk of chunks) {
           if (
             currentSlideIndexRef.current !== startSlideIndex ||
+            deckGenerationRef.current !== myGen ||
             !clientRef.current
           ) {
             allDispatched = false;
@@ -340,45 +368,161 @@ export default function TeacherPage() {
           const now = Math.round(
             performance.now() - lectureStartTimeRef.current,
           );
-          clientRef.current.send(EventType.SLIDE_DATA, now, payload);
+          const sent = clientRef.current.send(
+            EventType.SLIDE_DATA,
+            now,
+            payload,
+          );
+          if (!sent) {
+            allDispatched = false;
+            break;
+          }
           telemetryRef.current.recordFrame(
             EventType.SLIDE_DATA,
             9 + payload.length,
           );
 
-          const micActive =
+          // VAD-aware trickle pacing: use 58 kbps when silent/idle, yield to 34 kbps (or 10 kbps in 32k) during active speech
+          const micActivelySpeaking =
             !!audioCapturerRef.current?.isRunning() &&
-            !audioCapturerRef.current?.isMuted();
-          const effectiveTrickleBps = micActive
-            ? Math.min(
-                ActiveConfig.slideTrickleRateBps,
-                Math.max(
-                  8_000,
-                  ActiveConfig.totalBandwidthCapBps -
-                    ActiveConfig.audioBitrateBps -
-                    12_000,
-                ),
+            !audioCapturerRef.current?.isMuted() &&
+            performance.now() - lastVoiceSentAtRef.current < 450;
+          const idleCeiling = Math.min(
+            58_000,
+            Math.max(
+              ActiveConfig.slideTrickleRateBps,
+              ActiveConfig.totalBandwidthCapBps - 6_000,
+            ),
+          );
+          const effectiveTrickleBps = micActivelySpeaking
+            ? Math.max(
+                10_000,
+                ActiveConfig.totalBandwidthCapBps -
+                  ActiveConfig.audioBitrateBps -
+                  6_000,
               )
-            : ActiveConfig.slideTrickleRateBps;
+            : idleCeiling;
           const chunkDelayMs = Math.round(
             (chunkSize * 8 * 1000) / effectiveTrickleBps,
           );
           await interruptibleSleep(chunkDelayMs);
         }
 
-        if (allDispatched) {
+        if (allDispatched && deckGenerationRef.current === myGen) {
           transmittedQualitiesRef.current.add(`${slide.index}-${quality}`);
+        } else if (!clientRef.current) {
+          break;
+        } else if (deckGenerationRef.current !== myGen) {
+          break;
         }
       }
     } finally {
       isTrickleLoopRunningRef.current = false;
+      if (pendingTrickleRef.current && slidesRef.current.length > 0) {
+        pendingTrickleRef.current = false;
+        void runSlideTrickleLoop();
+      }
     }
   }, []);
+
+  const flushInkBatch = useCallback(() => {
+    const stroke = activeStrokeRef.current;
+    let lastPt = lastSentPointRef.current;
+    if (!stroke || rawPointBufferRef.current.length <= 1 || !lastPt) return;
+
+    const simplified = processRawPoints(
+      rawPointBufferRef.current,
+      ActiveConfig.rdpTolerance,
+    );
+    const pointsToSend = simplified.slice(1);
+    if (pointsToSend.length === 0) return;
+
+    const now = Math.round(performance.now() - lectureStartTimeRef.current);
+    for (let i = 0; i < pointsToSend.length; i += 255) {
+      const batch = pointsToSend.slice(i, i + 255);
+      const payload = encodeDeltaPoints(stroke.id, lastPt, batch);
+      clientRef.current?.send(EventType.STROKE_POINTS, now, payload);
+      telemetryRef.current.recordFrame(
+        EventType.STROKE_POINTS,
+        9 + payload.length,
+      );
+      lastPt = batch[batch.length - 1];
+    }
+
+    lastSentPointRef.current = lastPt;
+    rawPointBufferRef.current = [lastPt];
+  }, []);
+
+  const finalizeActiveStroke = useCallback(
+    (finalPt?: NormalizedPoint) => {
+      const stroke = activeStrokeRef.current;
+      if (!stroke) return;
+
+      const pt = finalPt ?? stroke.points[stroke.points.length - 1];
+      if (pt) {
+        const lastPt = stroke.points[stroke.points.length - 1];
+        const inkCanvas = inkCanvasRef.current;
+        const ctx = inkCanvas?.getContext("2d");
+        if (finalPt && ctx && lastPt) {
+          drawSegment(ctx, lastPt, pt, stroke);
+        }
+        if (finalPt) {
+          stroke.points.push(pt);
+          rawPointBufferRef.current.push(pt);
+        }
+      }
+
+      flushInkBatch();
+      if (inkBatchTimerRef.current) {
+        window.clearInterval(inkBatchTimerRef.current);
+        inkBatchTimerRef.current = null;
+      }
+
+      const endPt = pt ?? { x: 0, y: 0 };
+      const payload = encodeStrokeEnd({
+        strokeId: stroke.id,
+        endX: endPt.x,
+        endY: endPt.y,
+      });
+      const now = Math.round(performance.now() - lectureStartTimeRef.current);
+      clientRef.current?.send(EventType.STROKE_END, now, payload);
+      telemetryRef.current.recordFrame(
+        EventType.STROKE_END,
+        9 + payload.length,
+      );
+      logActivity(
+        "STROKE",
+        `Dispatched Stroke #${stroke.id} (${stroke.points.length} pts)`,
+      );
+
+      // Re-render current slide strokes cleanly when highlighter finishes so alpha doesn't stack on segments
+      if (stroke.tool === ToolType.HIGHLIGHTER) {
+        const inkCanvas = inkCanvasRef.current;
+        const inkCtx = inkCanvas?.getContext("2d");
+        if (inkCanvas && inkCtx) {
+          inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+          const existing = slideStrokesRef.current.get(
+            currentSlideIndexRef.current,
+          );
+          if (existing) {
+            for (const s of existing) renderFullStroke(inkCtx, s);
+          }
+        }
+      }
+
+      activeStrokeRef.current = null;
+      lastSentPointRef.current = null;
+      rawPointBufferRef.current = [];
+      debouncedSaveSession();
+    },
+    [debouncedSaveSession, flushInkBatch, logActivity],
+  );
 
   const activateSlide = useCallback(
     (index: number) => {
       const slides = slidesRef.current;
       if (index < 0 || index >= slides.length) return;
+      finalizeActiveStroke();
       currentSlideIndexRef.current = index;
       trickleWakeRef.current?.();
 
@@ -416,6 +560,7 @@ export default function TeacherPage() {
     },
     [
       debouncedSaveSession,
+      finalizeActiveStroke,
       logActivity,
       renderSlideToBackground,
       runSlideTrickleLoop,
@@ -428,6 +573,7 @@ export default function TeacherPage() {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "ArrowRight" || e.key === "PageDown") {
@@ -456,6 +602,7 @@ export default function TeacherPage() {
   // Mount-once initialization
   useEffect(() => {
     lectureStartTimeRef.current = performance.now();
+    nextStrokeIdRef.current = (Date.now() % 30_000) + 1;
 
     const session = getCurrentSession();
     const activeRoom = session?.user?.roomCode || "room-101";
@@ -486,7 +633,24 @@ export default function TeacherPage() {
       clientId: session?.user?.id,
     });
     clientRef.current = client;
-    const unsubStatus = client.onStatus((isConn) => setConnected(isConn));
+    const unsubStatus = client.onStatus((isConn) => {
+      setConnected(isConn);
+      if (isConn && slidesRef.current.length > 0) {
+        transmittedQualitiesRef.current.clear();
+        const idx = currentSlideIndexRef.current;
+        const now = Math.round(performance.now() - lectureStartTimeRef.current);
+        client.send(
+          EventType.SLIDE_CHANGE,
+          now,
+          encodeSlideChange({
+            slideIndex: idx,
+            totalSlides: slidesRef.current.length,
+            slideId: `slide-${idx + 1}`,
+          }),
+        );
+        void runSlideTrickleLoop();
+      }
+    });
 
     // Teacher audio player so host can hear student questions
     const studentPlayer = new AudioPlayoutEngine(ActiveConfig.playoutBufferMs);
@@ -522,6 +686,9 @@ export default function TeacherPage() {
       ActiveConfig.audioBitrateBps,
       ActiveConfig.audioChunkDurationMs,
       (opusBytes, durationMs, codecId) => {
+        if (opusBytes.byteLength > 0) {
+          lastVoiceSentAtRef.current = performance.now();
+        }
         const now = Math.round(performance.now() - lectureStartTimeRef.current);
         const payload = encodeAudioChunk({
           codecId,
@@ -554,10 +721,17 @@ export default function TeacherPage() {
           saved.currentSlideIndex || 0,
           saved.slides.length - 1,
         );
+        let maxStrokeId = 0;
         if (saved.slideStrokes) {
           for (const [sIdx, strokes] of saved.slideStrokes) {
             slideStrokesRef.current.set(sIdx, strokes);
+            for (const s of strokes) {
+              if (s.id > maxStrokeId) maxStrokeId = s.id;
+            }
           }
+        }
+        if (maxStrokeId > 0) {
+          nextStrokeIdRef.current = (maxStrokeId % 65535) + 1;
         }
         logActivity(
           "RESTORE",
@@ -580,7 +754,7 @@ export default function TeacherPage() {
       capturer.stop();
       client.close();
     };
-  }, [activateSlide, logActivity]);
+  }, [activateSlide, logActivity, runSlideTrickleLoop]);
 
   const sendModeration = (
     action: ModerationAction,
@@ -592,39 +766,17 @@ export default function TeacherPage() {
     clientRef.current?.send(EventType.MODERATION, now, payload);
   };
 
-  const flushInkBatch = useCallback(() => {
-    const stroke = activeStrokeRef.current;
-    const lastPt = lastSentPointRef.current;
-    if (!stroke || rawPointBufferRef.current.length <= 1 || !lastPt) return;
-
-    const simplified = processRawPoints(
-      rawPointBufferRef.current,
-      ActiveConfig.rdpTolerance,
-    );
-    const pointsToSend = simplified.slice(1);
-    if (pointsToSend.length === 0) return;
-
-    const payload = encodeDeltaPoints(stroke.id, lastPt, pointsToSend);
-    const now = Math.round(performance.now() - lectureStartTimeRef.current);
-    clientRef.current?.send(EventType.STROKE_POINTS, now, payload);
-    telemetryRef.current.recordFrame(
-      EventType.STROKE_POINTS,
-      9 + payload.length,
-    );
-
-    const tail = pointsToSend[pointsToSend.length - 1];
-    lastSentPointRef.current = tail;
-    rawPointBufferRef.current = [tail];
-  }, []);
-
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const canvas = inkCanvasRef.current;
     if (!canvas) return;
     e.preventDefault();
+    if (activeStrokeRef.current) {
+      finalizeActiveStroke();
+    }
     canvas.setPointerCapture(e.pointerId);
 
     const pt = normalizePoint(canvas, e.clientX, e.clientY);
-    const strokeId = nextStrokeIdRef.current++;
+    const strokeId = ((nextStrokeIdRef.current++ - 1) % 65535) + 1;
     const { tool, rgb, width } = toolRef.current;
 
     const stroke: ActiveStroke = {
@@ -687,45 +839,19 @@ export default function TeacherPage() {
   const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const stroke = activeStrokeRef.current;
     const canvas = inkCanvasRef.current;
-    const ctx = canvas?.getContext("2d");
     if (!stroke || !canvas) return;
     e.preventDefault();
 
     const pt = normalizePoint(canvas, e.clientX, e.clientY);
-    const lastPt = stroke.points[stroke.points.length - 1];
-    if (ctx && lastPt) {
-      drawSegment(ctx, lastPt, pt, stroke);
-    }
-    stroke.points.push(pt);
-    rawPointBufferRef.current.push(pt);
-
-    flushInkBatch();
-    if (inkBatchTimerRef.current) {
-      window.clearInterval(inkBatchTimerRef.current);
-      inkBatchTimerRef.current = null;
-    }
-
-    const payload = encodeStrokeEnd({
-      strokeId: stroke.id,
-      endX: pt.x,
-      endY: pt.y,
-    });
-    const now = Math.round(performance.now() - lectureStartTimeRef.current);
-    clientRef.current?.send(EventType.STROKE_END, now, payload);
-    telemetryRef.current.recordFrame(EventType.STROKE_END, 9 + payload.length);
-    logActivity(
-      "STROKE",
-      `Dispatched Stroke #${stroke.id} (${stroke.points.length} pts)`,
-    );
-
-    activeStrokeRef.current = null;
-    lastSentPointRef.current = null;
-    rawPointBufferRef.current = [];
-    debouncedSaveSession();
+    finalizeActiveStroke(pt);
   };
 
   const ingestSlideFiles = async (fileList: File[]) => {
     if (fileList.length === 0) return;
+
+    finalizeActiveStroke();
+    deckGenerationRef.current++;
+    trickleWakeRef.current?.();
 
     const now = Math.round(performance.now() - lectureStartTimeRef.current);
     clientRef.current?.send(EventType.CLEAR, now, encodeClear({ scope: 1 }));
@@ -742,12 +868,20 @@ export default function TeacherPage() {
     try {
       for (let i = 0; i < fileList.length; i++) {
         const file = fileList[i];
-        if (file.type === "application/pdf") {
-          const pdfSlides = await processPdfFile(file, (cur, total) => {
-            setUploadProgress(`Rendering PDF ${cur}/${total}...`);
-          });
+        const lowerName = file.name.toLowerCase();
+        if (file.type === "application/pdf" || lowerName.endsWith(".pdf")) {
+          const pdfSlides = await processPdfFile(
+            file,
+            (cur, total) => {
+              setUploadProgress(`Rendering PDF ${cur}/${total}...`);
+            },
+            slidesRef.current.length,
+          );
           slidesRef.current.push(...pdfSlides);
-        } else if (file.type.startsWith("image/")) {
+        } else if (
+          file.type.startsWith("image/") ||
+          /\.(png|jpe?g|webp)$/i.test(lowerName)
+        ) {
           setUploadProgress(`Processing image ${i + 1}/${fileList.length}...`);
           const imgSlide = await processImageFile(
             file,
@@ -756,6 +890,11 @@ export default function TeacherPage() {
           slidesRef.current.push(imgSlide);
         }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[Teacher] Slide processing error:", err);
+      logActivity("SLIDE_ERR", `Upload failed: ${msg}`);
+      alert(`Slide upload failed: ${msg}`);
     } finally {
       setUploadProgress(null);
     }
@@ -766,6 +905,8 @@ export default function TeacherPage() {
       "SLIDE",
       `Loaded ${slidesRef.current.length} slide pages successfully (Background prefetch active)`,
     );
+    activateSlide(0);
+
     for (const s of slidesRef.current) {
       void uploadSlideBackup(
         roomCodeRef.current,
@@ -780,12 +921,14 @@ export default function TeacherPage() {
         s.fullWebP,
       );
     }
-    await saveSession({
-      slides: slidesRef.current,
+    const compactSlides = slidesRef.current.map(
+      ({ localWebP: _drop, ...rest }) => rest,
+    );
+    void saveSession({
+      slides: compactSlides,
       currentSlideIndex: 0,
       slideStrokes: [],
     });
-    activateSlide(0);
   };
 
   const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -797,6 +940,9 @@ export default function TeacherPage() {
   };
 
   const handleResetSlides = async () => {
+    finalizeActiveStroke();
+    deckGenerationRef.current++;
+    trickleWakeRef.current?.();
     slidesRef.current = [];
     currentSlideIndexRef.current = 0;
     slideStrokesRef.current.clear();
@@ -1153,8 +1299,8 @@ export default function TeacherPage() {
             <div className="stage-frame">
               <canvas
                 ref={slideCanvasRef}
-                width={1920}
-                height={1080}
+                width={2560}
+                height={1440}
                 style={{
                   position: "absolute",
                   top: 0,
@@ -1165,8 +1311,8 @@ export default function TeacherPage() {
               />
               <canvas
                 ref={inkCanvasRef}
-                width={1920}
-                height={1080}
+                width={2560}
+                height={1440}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -1506,7 +1652,7 @@ export default function TeacherPage() {
             <span>Upload Slides</span>
             <input
               type="file"
-              accept="image/png,image/jpeg,application/pdf"
+              accept="image/png,image/jpeg,image/webp,application/pdf"
               multiple
               onChange={(e) => void handleFilesSelected(e)}
               style={{ display: "none" }}

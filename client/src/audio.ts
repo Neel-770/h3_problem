@@ -86,8 +86,12 @@ class LowCastPlayoutProcessor extends AudioWorkletProcessor {
           this.readPtr = (this.readPtr + drop) % this.capacity;
           this.available = trimTo;
         }
+        const wasBuffering = this.isBuffering;
         if (this.isBuffering && this.available >= this.targetBufferSamples) {
           this.isBuffering = false;
+        }
+        if (wasBuffering !== this.isBuffering) {
+          this.port.postMessage({ type: 'stats', available: this.available, isBuffering: this.isBuffering });
         }
       } else if (msg.type === 'reset') {
         this.writePtr = 0;
@@ -103,6 +107,7 @@ class LowCastPlayoutProcessor extends AudioWorkletProcessor {
     if (!output || output.length === 0) return true;
     const channel = output[0];
 
+    const wasBuffering = this.isBuffering;
     if (this.isBuffering || this.available < channel.length) {
       channel.fill(0);
       if (!this.isBuffering && this.available === 0) {
@@ -117,7 +122,7 @@ class LowCastPlayoutProcessor extends AudioWorkletProcessor {
     }
 
     this.reportTick++;
-    if (this.reportTick >= 15) {
+    if (wasBuffering !== this.isBuffering || this.reportTick >= 8) {
       this.reportTick = 0;
       this.port.postMessage({ type: 'stats', available: this.available, isBuffering: this.isBuffering });
     }
@@ -166,6 +171,7 @@ export class AudioCapturer {
   private muted = false;
   private running = false;
   private frameCounter = 0;
+  private totalSamplesEncoded = 0;
   private actualSampleRate = 48000;
   private silentFramesCount = 0;
   private lastSilentKeepaliveAt = 0;
@@ -212,6 +218,12 @@ export class AudioCapturer {
         "WebCodecs AudioEncoder is not supported in this browser (use Chrome/Edge/Firefox).",
       );
     }
+
+    this.muted = false;
+    this.frameCounter = 0;
+    this.totalSamplesEncoded = 0;
+    this.silentFramesCount = 0;
+    this.lastSilentKeepaliveAt = 0;
 
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -290,7 +302,10 @@ export class AudioCapturer {
         this.actualSampleRate === 48000
           ? rawSamples
           : resampleLinear(rawSamples, this.actualSampleRate, 48000);
-      const timestampUs = this.frameCounter * this.durationMs * 1000;
+      const timestampUs = Math.round(
+        (this.totalSamplesEncoded * 1_000_000) / 48000,
+      );
+      this.totalSamplesEncoded += samples.length;
       this.frameCounter++;
 
       const audioData = new AudioData({
@@ -372,6 +387,11 @@ export class AudioCapturer {
 
   public stop(): void {
     this.running = false;
+    this.muted = false;
+    this.frameCounter = 0;
+    this.totalSamplesEncoded = 0;
+    this.silentFramesCount = 0;
+    this.lastSilentKeepaliveAt = 0;
     try {
       this.workletNode?.disconnect();
     } catch {
@@ -434,13 +454,21 @@ export class AudioPlayoutEngine {
   private decodeTimestampUs = 0;
   private lastAudioArrivalMs = 0;
   private currentSpeakerId = "";
+  private lastDecoderRecoveryAt = 0;
 
   constructor(targetBufferMs = 250) {
     this.targetBufferMs = targetBufferMs;
   }
 
-  public getAudioContext(): AudioContext | null {
-    return this.ctx;
+  public resetClock(): void {
+    this.hasAnchor = false;
+    this.lastEnqueuedTeacherTs = -1;
+    this.pendingMeta.length = 0;
+    try {
+      this.workletNode?.port.postMessage({ type: "reset" });
+    } catch {
+      // ignore
+    }
   }
 
   public resetForSpeaker(speakerId: string): void {
@@ -582,6 +610,10 @@ export class AudioPlayoutEngine {
     }
   }
 
+  public getAudioContext(): AudioContext | null {
+    return this.ctx;
+  }
+
   private initDecoder(): void {
     this.decoder = new AudioDecoder({
       output: (audioData: AudioData) => {
@@ -594,6 +626,22 @@ export class AudioPlayoutEngine {
       error: (err: DOMException) => {
         console.warn("[AudioPlayout] Decoder error, resetting:", err);
         this.pendingMeta.length = 0;
+        const now = performance.now();
+        if (
+          this.enabled &&
+          this.ctx &&
+          now - this.lastDecoderRecoveryAt > 250
+        ) {
+          this.lastDecoderRecoveryAt = now;
+          try {
+            if (this.decoder && this.decoder.state !== "closed") {
+              this.decoder.close();
+            }
+          } catch {
+            // ignore
+          }
+          this.initDecoder();
+        }
       },
     });
 
@@ -618,8 +666,9 @@ export class AudioPlayoutEngine {
 
     if (codecId === AUDIO_CODEC_SILENT || opusData.byteLength === 0) {
       if (this.hasAnchor) {
+        const bufferedSec = this.bufferedSamples / this.actualSampleRate;
         this.anchorTeacherTs = teacherTsMs;
-        this.anchorCtxTime = this.ctx.currentTime;
+        this.anchorCtxTime = this.ctx.currentTime + bufferedSec;
       }
       return;
     }
@@ -629,7 +678,7 @@ export class AudioPlayoutEngine {
     if (
       this.lastEnqueuedTeacherTs >= 0 &&
       teacherTsMs <= this.lastEnqueuedTeacherTs &&
-      this.lastEnqueuedTeacherTs - teacherTsMs < 3000
+      this.lastEnqueuedTeacherTs - teacherTsMs < 500
     ) {
       return;
     }
@@ -680,7 +729,13 @@ export class AudioPlayoutEngine {
       pcm.buffer,
     ]);
 
-    const bufferedSec = this.bufferedSamples / this.actualSampleRate;
+    const targetSamples = Math.round(
+      (this.actualSampleRate * this.targetBufferMs) / 1000,
+    );
+    const effectiveSamples = this.isBuffering
+      ? Math.max(this.bufferedSamples + pcm.length, targetSamples)
+      : this.bufferedSamples + pcm.length;
+    const bufferedSec = effectiveSamples / this.actualSampleRate;
     this.anchorCtxTime = this.ctx.currentTime + bufferedSec;
     this.anchorTeacherTs = meta.teacherTsMs;
     this.hasAnchor = true;

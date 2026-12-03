@@ -258,10 +258,9 @@ describe("Telemetry & Sync Codecs", () => {
     assert.strictEqual(stAudio.speakerId, "stu-42");
     assert.deepStrictEqual(stAudio.data, opus);
 
-    assert.deepStrictEqual(
-      decodeHandRaise(encodeHandRaise({ raised: true })),
-      { raised: true },
-    );
+    assert.deepStrictEqual(decodeHandRaise(encodeHandRaise({ raised: true })), {
+      raised: true,
+    });
 
     const mod = {
       action: ModerationAction.ALLOW_MIC_ONE,
@@ -353,5 +352,66 @@ describe("Ramer-Douglas-Peucker (RDP) Simplification", () => {
       { x: 10, y: 10 },
     );
     assert.ok(Math.abs(d) < 1e-6);
+  });
+});
+
+describe("Protocol Edge Cases & Bounds Safety", () => {
+  it("should clamp delta point batches to 255 points without uint8 wrap", () => {
+    const ref = { x: 100, y: 100 };
+    const manyPoints = Array.from({ length: 300 }, (_, i) => ({
+      x: 100 + i,
+      y: 100 + i,
+    }));
+    const encoded = encodeDeltaPoints(12, ref, manyPoints);
+    const decoded = decodeDeltaPoints(encoded, ref);
+    assert.strictEqual(decoded.points.length, 255);
+    assert.deepStrictEqual(decoded.points[254], { x: 354, y: 354 });
+  });
+
+  it("should reject truncated SLIDE_CHANGE, JOIN, ROSTER_UPDATE, and STUDENT_STATUS frames", () => {
+    const validSlide = encodeSlideChange({
+      slideIndex: 1,
+      totalSlides: 3,
+      slideId: "slide-abc",
+    });
+    assert.throws(() => decodeSlideChange(validSlide.subarray(0, 7)));
+
+    const validJoin = encodeJoin({
+      role: "student",
+      clientVersion: 100,
+      roomCode: "room-long-name",
+      displayName: "Alex",
+    });
+    assert.throws(() => decodeJoin(validJoin.subarray(0, 8)));
+
+    const validRoster = encodeRosterUpdate({
+      allowAllMics: false,
+      requireApproval: true,
+      activeSpeakerId: "stu-1",
+      participants: [
+        {
+          id: "stu-1",
+          name: "Alex",
+          micAllowed: true,
+          handRaised: false,
+          admitted: true,
+          speaking: false,
+          kicked: false,
+        },
+      ],
+    });
+    assert.throws(() => decodeRosterUpdate(validRoster.subarray(0, 12)));
+
+    const validStatus = encodeStudentStatus({
+      yourId: "stu-1",
+      admitted: true,
+      kicked: false,
+      micAllowed: false,
+      allowAllMics: false,
+      handRaised: false,
+      activeSpeakerId: "stu-2",
+      activeSpeakerName: "Sam",
+    });
+    assert.throws(() => decodeStudentStatus(validStatus.subarray(0, 6)));
   });
 });

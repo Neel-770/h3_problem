@@ -29,6 +29,7 @@ import {
   EventType,
   EventHeader,
   SlideQuality,
+  ToolType,
   ActiveConfig,
   DEFAULT_CONFIG,
   TelemetryMetrics,
@@ -69,6 +70,7 @@ import { getCurrentSession, refreshAuthSession, signOut } from "@/auth";
 interface CachedSlide {
   preview?: CanvasImageSource;
   full?: CanvasImageSource;
+  fromIdb?: boolean;
 }
 
 interface QueuedVisualEvent {
@@ -167,6 +169,10 @@ export default function StudentPage() {
   const slideChunkStoreRef = useRef<
     Map<number, Map<SlideQuality, Map<number, Uint8Array>>>
   >(new Map());
+  const slideChunkTotalsRef = useRef<Map<string, number>>(new Map());
+  const deckEpochRef = useRef(0);
+  const pointerDotRef = useRef<HTMLDivElement | null>(null);
+  const hadConnectedRef = useRef(false);
   const currentSlideIndexRef = useRef(0);
   const visualPlayoutQueueRef = useRef<QueuedVisualEvent[]>([]);
 
@@ -268,6 +274,10 @@ export default function StudentPage() {
         }
       }
 
+      if (pointerDotRef.current) {
+        pointerDotRef.current.style.display = "none";
+      }
+
       if (change.slideId === "whiteboard") {
         const slideCanvas = slideCanvasRef.current;
         const slideCtx = slideCanvas?.getContext("2d");
@@ -295,12 +305,15 @@ export default function StudentPage() {
       } else {
         const qualMap = slideChunkStoreRef.current.get(change.slideIndex);
         const prevChunks = qualMap?.get(SlideQuality.PREVIEW);
+        const storedTotal = slideChunkTotalsRef.current.get(
+          `${change.slideIndex}-${SlideQuality.PREVIEW}`,
+        );
         if (prevChunks && prevChunks.size > 0) {
           renderSlidePlaceholder(
             change.slideIndex + 1,
             change.totalSlides,
             prevChunks.size,
-            prevChunks.size + 1,
+            storedTotal || prevChunks.size + 1,
             "Preview",
           );
         } else {
@@ -319,9 +332,11 @@ export default function StudentPage() {
     (header: EventHeader, payload: Uint8Array) => {
       const data = decodeSlideData(payload);
       const existingCache = slideImageCacheRef.current.get(data.slideIndex);
-      if (existingCache?.full) return;
-      if (data.quality === SlideQuality.PREVIEW && existingCache?.preview)
-        return;
+      if (existingCache && !existingCache.fromIdb) {
+        if (existingCache.full) return;
+        if (data.quality === SlideQuality.PREVIEW && existingCache.preview)
+          return;
+      }
 
       if (!slideChunkStoreRef.current.has(data.slideIndex)) {
         slideChunkStoreRef.current.set(data.slideIndex, new Map());
@@ -340,11 +355,16 @@ export default function StudentPage() {
         chunks.clear();
       }
       chunks.set(data.chunkIndex, data.data);
+      slideChunkTotalsRef.current.set(
+        `${data.slideIndex}-${data.quality}`,
+        data.totalChunks,
+      );
 
       if (
         data.slideIndex === currentSlideIndexRef.current &&
-        !existingCache?.full &&
-        !existingCache?.preview
+        (!existingCache ||
+          existingCache.fromIdb ||
+          (!existingCache.full && !existingCache.preview))
       ) {
         const qName =
           data.quality === SlideQuality.PREVIEW ? "Preview" : "Visuals";
@@ -375,12 +395,22 @@ export default function StudentPage() {
         offset += c.byteLength;
       }
 
+      const decodeEpoch = deckEpochRef.current;
       const blob = new Blob([merged], { type: "image/webp" });
       const applyDecodedImage = (img: CanvasImageSource) => {
+        if (deckEpochRef.current !== decodeEpoch) {
+          qualMap.delete(data.quality);
+          return;
+        }
         if (!slideImageCacheRef.current.has(data.slideIndex)) {
           slideImageCacheRef.current.set(data.slideIndex, {});
         }
         const entry = slideImageCacheRef.current.get(data.slideIndex)!;
+        if (entry.fromIdb) {
+          entry.preview = undefined;
+          entry.full = undefined;
+          entry.fromIdb = false;
+        }
         if (data.quality === SlideQuality.FULL) entry.full = img;
         else entry.preview = img;
 
@@ -404,21 +434,26 @@ export default function StudentPage() {
         }
       };
 
-      if (typeof createImageBitmap === "function") {
-        void createImageBitmap(blob)
-          .then(applyDecodedImage)
-          .catch(() => {
-            // Fallback to Image element
-          });
-      } else {
+      const decodeViaImageElement = () => {
         const url = URL.createObjectURL(blob);
         const img = new Image();
         img.onload = () => {
           URL.revokeObjectURL(url);
           applyDecodedImage(img);
         };
-        img.onerror = () => URL.revokeObjectURL(url);
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          qualMap.delete(data.quality);
+        };
         img.src = url;
+      };
+
+      if (typeof createImageBitmap === "function") {
+        void createImageBitmap(blob)
+          .then(applyDecodedImage)
+          .catch(decodeViaImageElement);
+      } else {
+        decodeViaImageElement();
       }
     },
     [logStudentEvent, renderImageToSlideCanvas, renderSlidePlaceholder],
@@ -480,7 +515,7 @@ export default function StudentPage() {
           break;
         }
         case EventType.STROKE_END: {
-          if (!inkCtx) break;
+          if (!inkCtx || !inkCanvas) break;
           const e = decodeStrokeEnd(payload);
           const stroke = activeStrokesRef.current.get(e.strokeId);
           if (!stroke || stroke.points.length === 0) break;
@@ -488,15 +523,26 @@ export default function StudentPage() {
           if (stroke.points.length >= 2) {
             const p0 = stroke.points[stroke.points.length - 2];
             const p1 = stroke.points[stroke.points.length - 1];
+            drawSmoothSegment(inkCtx, p0, p1, endPt, stroke);
             const mid = {
-              x: Math.round((p0.x + p1.x) / 2),
-              y: Math.round((p0.y + p1.y) / 2),
+              x: Math.round((p1.x + endPt.x) / 2),
+              y: Math.round((p1.y + endPt.y) / 2),
             };
             drawSegment(inkCtx, mid, endPt, stroke);
           } else {
             drawSegment(inkCtx, stroke.points[0], endPt, stroke);
           }
           stroke.points.push(endPt);
+
+          if (stroke.tool === ToolType.HIGHLIGHTER) {
+            inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+            const existing = slideStrokesRef.current.get(
+              currentSlideIndexRef.current,
+            );
+            if (existing) {
+              for (const s of existing) renderFullStroke(inkCtx, s);
+            }
+          }
           break;
         }
         case EventType.CLEAR: {
@@ -504,11 +550,15 @@ export default function StudentPage() {
           if (inkCanvas && inkCtx)
             inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
           activeStrokesRef.current.clear();
+          if (pointerDotRef.current) {
+            pointerDotRef.current.style.display = "none";
+          }
 
           if (scope === 1) {
             slideStrokesRef.current.clear();
             slideImageCacheRef.current.clear();
             slideChunkStoreRef.current.clear();
+            slideChunkTotalsRef.current.clear();
             void clearStudentSlides(roomCodeRef.current);
             const slideCanvas = slideCanvasRef.current;
             const slideCtx = slideCanvas?.getContext("2d");
@@ -522,17 +572,16 @@ export default function StudentPage() {
           break;
         }
         case EventType.POINTER: {
-          if (!inkCanvas || !inkCtx) break;
+          const dot = pointerDotRef.current;
+          if (!dot) break;
           const { visible, x, y } = decodePointer(payload);
-          if (!visible) break;
-          const px = (x / 65535) * inkCanvas.width;
-          const py = (y / 65535) * inkCanvas.height;
-          inkCtx.save();
-          inkCtx.beginPath();
-          inkCtx.arc(px, py, 6, 0, Math.PI * 2);
-          inkCtx.fillStyle = "#ef4444";
-          inkCtx.fill();
-          inkCtx.restore();
+          if (!visible) {
+            dot.style.display = "none";
+            break;
+          }
+          dot.style.display = "block";
+          dot.style.left = `${(x / 65535) * 100}%`;
+          dot.style.top = `${(y / 65535) * 100}%`;
           break;
         }
       }
@@ -546,6 +595,7 @@ export default function StudentPage() {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "f" || e.key === "F") {
@@ -651,8 +701,14 @@ export default function StudentPage() {
 
     const unsubStatus = client.onStatus((isConn, closeCode) => {
       setConnected(isConn);
-      if (!isConn) {
-        telemetryRef.current.incrementReconnect();
+      if (isConn) {
+        if (hadConnectedRef.current) {
+          telemetryRef.current.incrementReconnect();
+          player.resetClock();
+          peerPlayer.resetClock();
+        }
+        hadConnectedRef.current = true;
+      } else {
         if (closeCode === 4003) {
           capturer.stop();
           setMicState("off");
@@ -720,11 +776,27 @@ export default function StudentPage() {
         case EventType.SLIDE_DATA:
           handleSlideData(header, payload);
           break;
+        case EventType.CLEAR: {
+          const scope = payload.length > 0 ? decodeClear(payload).scope : 0;
+          if (scope === 1) {
+            // Immediately clear slide cache & bump epoch so incoming SLIDE_DATA for the new deck is never dropped
+            deckEpochRef.current++;
+            slideImageCacheRef.current.clear();
+            slideChunkStoreRef.current.clear();
+            slideChunkTotalsRef.current.clear();
+            void clearStudentSlides(roomCodeRef.current);
+          }
+          visualPlayoutQueueRef.current.push({
+            header,
+            payload: new Uint8Array(payload),
+            enqueuedAt: performance.now(),
+          });
+          break;
+        }
         case EventType.SLIDE_CHANGE:
         case EventType.STROKE_START:
         case EventType.STROKE_POINTS:
         case EventType.STROKE_END:
-        case EventType.CLEAR:
         case EventType.POINTER:
           visualPlayoutQueueRef.current.push({
             header,
@@ -733,12 +805,9 @@ export default function StudentPage() {
           });
           break;
         case EventType.HEARTBEAT: {
-          const { serverTime } = decodeHeartbeat(payload);
+          decodeHeartbeat(payload);
           if (!player.isAudioActive()) {
-            const elapsed = Math.round(
-              performance.now() - studentStartTimeRef.current,
-            );
-            telemetryRef.current.recordDrift(Math.abs(elapsed - serverTime));
+            telemetryRef.current.recordDrift(0);
           }
           break;
         }
@@ -764,9 +833,10 @@ export default function StudentPage() {
         ) {
           queue.shift();
           if (clockMs !== null && next.header.timestamp > 0) {
-            telemetryRef.current.recordDrift(
-              Math.round(Math.abs(clockMs - next.header.timestamp)),
-            );
+            const delta = Math.round(Math.abs(clockMs - next.header.timestamp));
+            if (delta < 5000) {
+              telemetryRef.current.recordDrift(delta);
+            }
           }
           applyVisualEvent(next.header, next.payload);
         } else {
@@ -796,9 +866,10 @@ export default function StudentPage() {
         img.onload = () => {
           URL.revokeObjectURL(url);
           if (!slideImageCacheRef.current.has(rec.slideIndex)) {
-            slideImageCacheRef.current.set(rec.slideIndex, {});
+            slideImageCacheRef.current.set(rec.slideIndex, { fromIdb: true });
           }
           const entry = slideImageCacheRef.current.get(rec.slideIndex)!;
+          if (entry.fromIdb === undefined) return;
           if (rec.quality === SlideQuality.FULL) entry.full = img;
           else entry.preview = img;
 
@@ -1029,8 +1100,8 @@ export default function StudentPage() {
             <div className="stage-frame">
               <canvas
                 ref={slideCanvasRef}
-                width={1920}
-                height={1080}
+                width={2560}
+                height={1440}
                 style={{
                   position: "absolute",
                   top: 0,
@@ -1041,8 +1112,8 @@ export default function StudentPage() {
               />
               <canvas
                 ref={inkCanvasRef}
-                width={1920}
-                height={1080}
+                width={2560}
+                height={1440}
                 style={{
                   position: "absolute",
                   top: 0,
@@ -1050,6 +1121,21 @@ export default function StudentPage() {
                   width: "100%",
                   height: "100%",
                   pointerEvents: "none",
+                }}
+              />
+              <div
+                ref={pointerDotRef}
+                style={{
+                  display: "none",
+                  position: "absolute",
+                  width: "14px",
+                  height: "14px",
+                  borderRadius: "9999px",
+                  backgroundColor: "rgba(239, 68, 68, 0.92)",
+                  boxShadow: "0 0 10px 3px rgba(239, 68, 68, 0.55)",
+                  transform: "translate(-50%, -50%)",
+                  pointerEvents: "none",
+                  zIndex: 10,
                 }}
               />
             </div>
@@ -1076,7 +1162,11 @@ export default function StudentPage() {
                 <button
                   type="button"
                   onClick={() =>
-                    void audioPlayerRef.current?.resumeIfSuspended()
+                    void audioPlayerRef.current
+                      ?.resumeIfSuspended()
+                      .then((running) => {
+                        if (running) setAudioSuspended(false);
+                      })
                   }
                   className="stage-pill-btn"
                   style={{

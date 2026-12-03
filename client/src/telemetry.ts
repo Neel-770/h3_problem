@@ -3,7 +3,7 @@
  * Tracks per-stream throughput (audio, ink, slides, control),
  * total throughput vs cap, clock drift, buffer levels, and packet loss.
  */
-import { EventType, TelemetryMetrics, ActiveConfig } from '@lowcast/shared';
+import { EventType, TelemetryMetrics, ActiveConfig } from "@lowcast/shared";
 
 export class TelemetryTracker {
   private audioBytes = 0;
@@ -18,8 +18,8 @@ export class TelemetryTracker {
   private controlKbps = 0;
   private driftMs = 0;
   private bufferLevelMs = ActiveConfig.playoutBufferMs;
-  private expectedNextSeq = 1;
-  private lostPackets = 0;
+  private expectedNextSeq = 0;
+  private readonly missingSeqs = new Set<number>();
   private totalReceivedPackets = 0;
   private reconnectCount = 0;
 
@@ -53,10 +53,26 @@ export class TelemetryTracker {
 
     if (seq !== undefined && seq > 0) {
       this.totalReceivedPackets++;
-      if (this.expectedNextSeq > 0 && seq > this.expectedNextSeq) {
-        this.lostPackets += seq - this.expectedNextSeq;
+      if (this.expectedNextSeq === 0) {
+        this.expectedNextSeq = seq + 1;
+      } else if (this.missingSeqs.has(seq)) {
+        // Out-of-order lower-priority frame (e.g. P3 slide chunk) arrived after P0 audio
+        this.missingSeqs.delete(seq);
+      } else if (seq > this.expectedNextSeq) {
+        const gap = seq - this.expectedNextSeq;
+        if (gap < 1000) {
+          for (
+            let s = this.expectedNextSeq;
+            s < seq && this.missingSeqs.size < 2000;
+            s++
+          ) {
+            this.missingSeqs.add(s);
+          }
+        }
+        this.expectedNextSeq = seq + 1;
+      } else if (seq === this.expectedNextSeq) {
+        this.expectedNextSeq = seq + 1;
       }
-      this.expectedNextSeq = seq + 1;
     }
   }
 
@@ -94,10 +110,13 @@ export class TelemetryTracker {
       this.lastCalculationTime = now;
     }
 
-    const totalKbps = this.audioKbps + this.inkKbps + this.slidesKbps + this.controlKbps;
-    const lossPercent = this.totalReceivedPackets > 0
-      ? (this.lostPackets / (this.totalReceivedPackets + this.lostPackets)) * 100
-      : 0;
+    const totalKbps =
+      this.audioKbps + this.inkKbps + this.slidesKbps + this.controlKbps;
+    const lostCount = this.missingSeqs.size;
+    const lossPercent =
+      this.totalReceivedPackets > 0
+        ? (lostCount / (this.totalReceivedPackets + lostCount)) * 100
+        : 0;
 
     return {
       audioKbps: Number(this.audioKbps.toFixed(2)),

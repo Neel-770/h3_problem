@@ -112,19 +112,42 @@ export function wrapOpusFramesToOgg(
   opusTags.set(vendor, 12);
   tv.setUint32(12 + vendor.byteLength, 0, true);
 
-  const page0 = buildOggPage([opusHead], 0n, serial, 0, 0x02);
-  const page1 = buildOggPage([opusTags], 0n, serial, 1, 0x00);
+  const pages: Uint8Array[] = [
+    buildOggPage([opusHead], 0n, serial, 0, 0x02),
+    buildOggPage([opusTags], 0n, serial, 1, 0x00),
+  ];
 
   const samplesPerFrame = BigInt(Math.round((48000 * durationMs) / 1000));
-  const totalGranule = samplesPerFrame * BigInt(frames.length);
-  const page2 = buildOggPage(frames, totalGranule, serial, 2, 0x04);
+  let pageSeq = 2;
+  let granulePos = 0n;
+  let batch: Uint8Array[] = [];
+  let batchSegments = 0;
 
-  const out = new Uint8Array(
-    page0.byteLength + page1.byteLength + page2.byteLength,
-  );
-  out.set(page0, 0);
-  out.set(page1, page0.byteLength);
-  out.set(page2, page0.byteLength + page1.byteLength);
+  for (let i = 0; i < frames.length; i++) {
+    const pkt = frames[i];
+    const segs = Math.floor(pkt.byteLength / 255) + 1;
+    if (batch.length > 0 && batchSegments + segs > 255) {
+      pages.push(buildOggPage(batch, granulePos, serial, pageSeq++, 0x00));
+      batch = [];
+      batchSegments = 0;
+    }
+    batch.push(pkt);
+    batchSegments += segs;
+    granulePos += samplesPerFrame;
+  }
+
+  if (batch.length > 0 || pages.length === 2) {
+    pages.push(buildOggPage(batch, granulePos, serial, pageSeq, 0x04));
+  }
+
+  let totalBytes = 0;
+  for (const p of pages) totalBytes += p.byteLength;
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const p of pages) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
   return out;
 }
 
@@ -179,19 +202,26 @@ export class GeminiRoomAssistant {
     if (!isGeminiReady()) return;
 
     const decoded = decodeAudioChunk(payload);
+    const room = this.getRoom(roomCode);
+    const elapsed = Date.now() - room.lastRunAt;
     if (
       decoded.codecId === AUDIO_CODEC_SILENT ||
       decoded.data.byteLength === 0
     ) {
+      if (
+        !room.inFlight &&
+        room.pendingOpusFrames.length >= 15 &&
+        elapsed >= 1500
+      ) {
+        void this.flushAudioBatch(roomCode, room, store);
+      }
       return;
     }
 
-    const room = this.getRoom(roomCode);
     room.frameDurationMs = decoded.durationMs || 40;
     room.pendingOpusFrames.push(new Uint8Array(decoded.data));
 
-    // Process roughly every ~4 seconds (100 frames at 40ms) without overlapping API calls
-    const elapsed = Date.now() - room.lastRunAt;
+    // Process roughly every ~4 seconds without overlapping API calls
     if (
       !room.inFlight &&
       room.pendingOpusFrames.length >= 60 &&
@@ -240,7 +270,11 @@ export class GeminiRoomAssistant {
       const rawText = await this.callGemini(parts, true);
       if (!rawText) return;
 
-      const parsed = JSON.parse(rawText) as {
+      const cleanedJson = rawText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "");
+      const parsed = JSON.parse(cleanedJson) as {
         caption?: string;
         recapBullet?: string;
       };
@@ -332,13 +366,17 @@ export class GeminiRoomAssistant {
     jsonMode: boolean,
   ): Promise<string | null> {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const generationConfig: Record<string, unknown> = {
+      temperature: 0.2,
+      maxOutputTokens: 512,
+      ...(jsonMode ? { responseMimeType: "application/json" } : {}),
+      ...(GEMINI_MODEL.startsWith("gemini-2.5")
+        ? { thinkingConfig: { thinkingBudget: 0 } }
+        : {}),
+    };
     const body: Record<string, unknown> = {
       contents: [{ role: "user", parts }],
-      generationConfig: {
-        temperature: 0.2,
-        maxOutputTokens: 256,
-        ...(jsonMode ? { responseMimeType: "application/json" } : {}),
-      },
+      generationConfig,
     };
 
     const res = await fetch(endpoint, {

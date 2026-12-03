@@ -201,8 +201,17 @@ export class LectureStore {
     if (!this.state.slideChunks.has(sd.slideIndex)) {
       this.state.slideChunks.set(sd.slideIndex, new Map());
     }
+    const chunksMap = this.state.slideChunks.get(sd.slideIndex)!;
+    const prefix = `${sd.quality}-`;
+    if (sd.chunkIndex === 0) {
+      for (const existingKey of Array.from(chunksMap.keys())) {
+        if (existingKey.startsWith(prefix)) {
+          chunksMap.delete(existingKey);
+        }
+      }
+    }
     const key = `${sd.quality}-${sd.chunkIndex}`;
-    this.state.slideChunks.get(sd.slideIndex)!.set(key, new Uint8Array(frame));
+    chunksMap.set(key, new Uint8Array(frame));
   }
 
   /**
@@ -247,6 +256,22 @@ export class LectureStore {
    * 3. Active strokes on current slide (renders all drawing annotations immediately)
    * 4. Full WebP chunks (progressively trickles in background to upgrade sharpness)
    */
+  private getSortedChunkFrames(
+    chunksMap: Map<string, Uint8Array> | undefined,
+    quality: number,
+  ): Uint8Array[] {
+    if (!chunksMap) return [];
+    const prefix = `${quality}-`;
+    const entries: Array<{ idx: number; frame: Uint8Array }> = [];
+    for (const [key, chunkFrame] of chunksMap.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      const idx = parseInt(key.slice(prefix.length), 10);
+      entries.push({ idx: Number.isNaN(idx) ? 0 : idx, frame: chunkFrame });
+    }
+    entries.sort((a, b) => a.idx - b.idx);
+    return entries.map((e) => e.frame);
+  }
+
   public getCatchupFrames(): Uint8Array[] {
     const frames: Uint8Array[] = [];
 
@@ -260,23 +285,14 @@ export class LectureStore {
       frames.push(this.state.lastAiRecapFrame);
     }
 
-    const currentSlideChunks = this.state.slideChunks.get(
-      this.state.currentSlideIndex,
-    );
+    const curIdx = this.state.currentSlideIndex;
+    const currentSlideChunks = this.state.slideChunks.get(curIdx);
 
-    // 2. Send PREVIEW chunks (quality = 0) first for instant visual feedback
-    if (currentSlideChunks) {
-      for (const [key, chunkFrame] of currentSlideChunks.entries()) {
-        if (key.startsWith("0-")) {
-          frames.push(chunkFrame);
-        }
-      }
-    }
+    // 2. Send current slide PREVIEW chunks (quality = 0) first for instant visual feedback
+    frames.push(...this.getSortedChunkFrames(currentSlideChunks, 0));
 
     // 3. Send all active strokes on the current slide in order so drawings appear right away
-    const currentStrokes = this.state.slideStrokes.get(
-      this.state.currentSlideIndex,
-    );
+    const currentStrokes = this.state.slideStrokes.get(curIdx);
     if (currentStrokes) {
       for (const strokeFrames of currentStrokes.values()) {
         for (const f of strokeFrames) {
@@ -285,13 +301,14 @@ export class LectureStore {
       }
     }
 
-    // 4. Send FULL quality chunks (quality = 1) trickling in background
-    if (currentSlideChunks) {
-      for (const [key, chunkFrame] of currentSlideChunks.entries()) {
-        if (key.startsWith("1-")) {
-          frames.push(chunkFrame);
-        }
-      }
+    // 4. Send current slide FULL quality chunks (quality = 1) trickling in background
+    frames.push(...this.getSortedChunkFrames(currentSlideChunks, 1));
+
+    // 5. Background-cache other slides (SLIDE_DATA carries explicit slideIndex)
+    for (const [slideIdx, chunksMap] of this.state.slideChunks.entries()) {
+      if (slideIdx === curIdx) continue;
+      frames.push(...this.getSortedChunkFrames(chunksMap, 0));
+      frames.push(...this.getSortedChunkFrames(chunksMap, 1));
     }
 
     return frames;
@@ -309,38 +326,44 @@ export class LectureStore {
   }
 
   /**
-   * Reassembles active slide PREVIEW (quality=0) WebP bytes for Gemini multimodal grounding.
+   * Reassembles active slide PREVIEW (quality=0) or FULL (quality=1 fallback) WebP bytes for Gemini multimodal grounding.
    */
   public getActiveSlidePreviewWebP(): Uint8Array | null {
     const chunksMap = this.state.slideChunks.get(this.state.currentSlideIndex);
     if (!chunksMap) return null;
 
-    const decodedChunks: { index: number; total: number; data: Uint8Array }[] =
-      [];
-    for (const [key, frame] of chunksMap.entries()) {
-      if (!key.startsWith("0-")) continue;
-      const sd = decodeSlideData(frame.subarray(9));
-      decodedChunks.push({
-        index: sd.chunkIndex,
-        total: sd.totalChunks,
-        data: sd.data,
-      });
-    }
-    if (decodedChunks.length === 0) return null;
+    for (const qualityPrefix of ["0-", "1-"]) {
+      const decodedChunks: {
+        index: number;
+        total: number;
+        data: Uint8Array;
+      }[] = [];
+      for (const [key, frame] of chunksMap.entries()) {
+        if (!key.startsWith(qualityPrefix)) continue;
+        const sd = decodeSlideData(frame.subarray(9));
+        decodedChunks.push({
+          index: sd.chunkIndex,
+          total: sd.totalChunks,
+          data: sd.data,
+        });
+      }
+      if (decodedChunks.length === 0) continue;
 
-    decodedChunks.sort((a, b) => a.index - b.index);
-    const totalExpected = decodedChunks[0].total;
-    if (decodedChunks.length < totalExpected) return null;
+      decodedChunks.sort((a, b) => a.index - b.index);
+      const totalExpected = decodedChunks[0].total;
+      if (decodedChunks.length < totalExpected) continue;
 
-    let totalBytes = 0;
-    for (const c of decodedChunks) totalBytes += c.data.byteLength;
-    const out = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const c of decodedChunks) {
-      out.set(c.data, offset);
-      offset += c.data.byteLength;
+      let totalBytes = 0;
+      for (const c of decodedChunks) totalBytes += c.data.byteLength;
+      const out = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const c of decodedChunks) {
+        out.set(c.data, offset);
+        offset += c.data.byteLength;
+      }
+      return out;
     }
-    return out;
+    return null;
   }
 
   public getEventLog(): readonly Uint8Array[] {

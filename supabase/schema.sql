@@ -82,3 +82,9 @@ create policy "Authenticated teachers can upload slides"
   on storage.objects for insert
   to authenticated
   with check (bucket_id = 'slides');
+
+create policy "Authenticated teachers can update slides"
+  on storage.objects for update
+  to authenticated
+  using (bucket_id = 'slides')
+  with check (bucket_id = 'slides');

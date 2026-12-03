@@ -2,9 +2,9 @@
  * Authentication and Session Management for LowCast.
  * Integrates Supabase Auth when configured, while keeping 1-click demo mode available.
  */
-import { supabase, isSupabaseConfigured } from './supabase.js';
+import { supabase, isSupabaseConfigured } from "./supabase.js";
 
-export type UserRole = 'teacher' | 'student';
+export type UserRole = "teacher" | "student";
 
 export interface User {
   id: string;
@@ -23,24 +23,24 @@ export interface AuthSession {
   isDemo?: boolean;
 }
 
-const STORAGE_SESSION_KEY = 'lowcast_auth_session';
+const STORAGE_SESSION_KEY = "lowcast_auth_session";
 
 const DEMO_USERS: Record<UserRole, User> = {
   teacher: {
-    id: 'usr_teacher_demo',
-    name: 'Prof. Elena Vance',
-    email: 'teacher@lowcast.io',
-    role: 'teacher',
-    roomCode: 'room-101',
-    subject: 'Distributed Systems & Signal Theory',
+    id: "usr_teacher_demo",
+    name: "Prof. Elena Vance",
+    email: "teacher@lowcast.io",
+    role: "teacher",
+    roomCode: "room-101",
+    subject: "Distributed Systems & Signal Theory",
     createdAt: Date.now() - 86400000,
   },
   student: {
-    id: 'usr_student_demo',
-    name: 'Alex Rivera',
-    email: 'student@lowcast.io',
-    role: 'student',
-    roomCode: 'room-101',
+    id: "usr_student_demo",
+    name: "Alex Rivera",
+    email: "student@lowcast.io",
+    role: "student",
+    roomCode: "room-101",
     createdAt: Date.now() - 43200000,
   },
 };
@@ -52,15 +52,21 @@ function mapSupabaseUser(supaUser: {
   user_metadata?: Record<string, unknown>;
 }): User {
   const meta = supaUser.user_metadata || {};
-  const role: UserRole = meta.role === 'teacher' ? 'teacher' : 'student';
+  const role: UserRole = meta.role === "teacher" ? "teacher" : "student";
   return {
     id: supaUser.id,
-    name: (typeof meta.name === 'string' && meta.name) || supaUser.email?.split('@')[0] || 'LowCast User',
-    email: supaUser.email || '',
+    name:
+      (typeof meta.name === "string" && meta.name) ||
+      supaUser.email?.split("@")[0] ||
+      "LowCast User",
+    email: supaUser.email || "",
     role,
-    roomCode: (typeof meta.room_code === 'string' && meta.room_code) || 'room-101',
-    subject: typeof meta.subject === 'string' ? meta.subject : undefined,
-    createdAt: supaUser.created_at ? new Date(supaUser.created_at).getTime() : Date.now(),
+    roomCode:
+      (typeof meta.room_code === "string" && meta.room_code) || "room-101",
+    subject: typeof meta.subject === "string" ? meta.subject : undefined,
+    createdAt: supaUser.created_at
+      ? new Date(supaUser.created_at).getTime()
+      : Date.now(),
   };
 }
 
@@ -74,17 +80,25 @@ export async function signUp(params: {
   role: UserRole;
   roomCode?: string;
   subject?: string;
-}): Promise<{ success: boolean; error?: string; user?: User; needsConfirmation?: boolean }> {
+}): Promise<{
+  success: boolean;
+  error?: string;
+  user?: User;
+  needsConfirmation?: boolean;
+}> {
   const normalizedEmail = params.email.trim().toLowerCase();
   const name = params.name.trim();
-  const roomCode = (params.roomCode || 'room-101').trim() || 'room-101';
+  const roomCode = (params.roomCode || "room-101").trim() || "room-101";
 
-  if (!name) return { success: false, error: 'Please enter your full name.' };
-  if (!normalizedEmail || !normalizedEmail.includes('@')) {
-    return { success: false, error: 'Please enter a valid email address.' };
+  if (!name) return { success: false, error: "Please enter your full name." };
+  if (!normalizedEmail || !normalizedEmail.includes("@")) {
+    return { success: false, error: "Please enter a valid email address." };
   }
   if (!params.password || params.password.length < 6) {
-    return { success: false, error: 'Password must be at least 6 characters long.' };
+    return {
+      success: false,
+      error: "Password must be at least 6 characters long.",
+    };
   }
 
   if (!isSupabaseConfigured() || !supabase) {
@@ -94,7 +108,7 @@ export async function signUp(params: {
       email: normalizedEmail,
       role: params.role,
       roomCode,
-      subject: params.role === 'teacher' ? params.subject?.trim() : undefined,
+      subject: params.role === "teacher" ? params.subject?.trim() : undefined,
       createdAt: Date.now(),
     };
     setCurrentSession(localUser, undefined, true);
@@ -109,7 +123,10 @@ export async function signUp(params: {
         name,
         role: params.role,
         room_code: roomCode,
-        subject: params.role === 'teacher' ? (params.subject?.trim() || 'General Lecture') : undefined,
+        subject:
+          params.role === "teacher"
+            ? params.subject?.trim() || "General Lecture"
+            : undefined,
       },
     },
   });
@@ -119,7 +136,7 @@ export async function signUp(params: {
   }
 
   if (!data.user) {
-    return { success: false, error: 'Registration failed. Please try again.' };
+    return { success: false, error: "Registration failed. Please try again." };
   }
 
   const user = mapSupabaseUser(data.user);
@@ -127,7 +144,7 @@ export async function signUp(params: {
   if (data.session) {
     setCurrentSession(user, data.session.access_token, false);
     // Best-effort profile upsert (safe if schema.sql hasn't been run yet)
-    void supabase.from('profiles').upsert({
+    void supabase.from("profiles").upsert({
       id: user.id,
       name: user.name,
       email: user.email,
@@ -151,14 +168,17 @@ export async function signUp(params: {
 export async function signIn(
   email: string,
   password: string,
-  preferredRole?: UserRole
+  preferredRole?: UserRole,
 ): Promise<{ success: boolean; error?: string; user?: User }> {
   const normalizedEmail = email.trim().toLowerCase();
-  if (!normalizedEmail) return { success: false, error: 'Please enter your email address.' };
-  if (!password) return { success: false, error: 'Please enter your password.' };
+  if (!normalizedEmail)
+    return { success: false, error: "Please enter your email address." };
+  if (!password)
+    return { success: false, error: "Please enter your password." };
 
   if (!isSupabaseConfigured() || !supabase) {
-    const demo = preferredRole === 'student' ? DEMO_USERS.student : DEMO_USERS.teacher;
+    const demo =
+      preferredRole === "student" ? DEMO_USERS.student : DEMO_USERS.teacher;
     setCurrentSession({ ...demo, email: normalizedEmail }, undefined, true);
     return { success: true, user: demo };
   }
@@ -169,13 +189,10 @@ export async function signIn(
   });
 
   if (error || !data.user || !data.session) {
-    return { success: false, error: error?.message || 'Invalid email or password.' };
-  }
-
-  // Update role metadata if user explicitly switched role card on login
-  if (preferredRole && data.user.user_metadata?.role !== preferredRole) {
-    await supabase.auth.updateUser({ data: { role: preferredRole } });
-    data.user.user_metadata = { ...data.user.user_metadata, role: preferredRole };
+    return {
+      success: false,
+      error: error?.message || "Invalid email or password.",
+    };
   }
 
   const user = mapSupabaseUser(data.user);
@@ -219,8 +236,10 @@ export async function refreshAuthSession(): Promise<AuthSession | null> {
       setCurrentSession(user, data.session.access_token, false);
       return getCurrentSession();
     }
+    localStorage.removeItem(STORAGE_SESSION_KEY);
+    return null;
   } catch {
-    // Keep cached fallback
+    // Keep cached fallback on transient error
   }
   return cached;
 }
@@ -228,7 +247,11 @@ export async function refreshAuthSession(): Promise<AuthSession | null> {
 /**
  * Stores the active session in localStorage.
  */
-export function setCurrentSession(user: User, accessToken?: string, isDemo = false): void {
+export function setCurrentSession(
+  user: User,
+  accessToken?: string,
+  isDemo = false,
+): void {
   try {
     const session: AuthSession = {
       user,
@@ -238,7 +261,7 @@ export function setCurrentSession(user: User, accessToken?: string, isDemo = fal
     };
     localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(session));
   } catch (err) {
-    console.error('[Auth] Failed to set current session:', err);
+    console.error("[Auth] Failed to set current session:", err);
   }
 }
 
@@ -252,6 +275,6 @@ export async function signOut(): Promise<void> {
       await supabase.auth.signOut();
     }
   } catch (err) {
-    console.error('[Auth] Failed to sign out:', err);
+    console.error("[Auth] Failed to sign out:", err);
   }
 }

@@ -58,10 +58,18 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === "/ai/ask" && req.method === "POST") {
     let body = "";
+    let tooLarge = false;
     req.on("data", (chunk) => {
+      if (tooLarge) return;
       body += chunk;
+      if (body.length > 65_536) {
+        tooLarge = true;
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Request body too large" }));
+      }
     });
     req.on("end", async () => {
+      if (tooLarge) return;
       try {
         const parsed = JSON.parse(body || "{}") as {
           roomCode?: string;
@@ -89,10 +97,18 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === "/config/bandwidth" && req.method === "POST") {
     let body = "";
+    let tooLarge = false;
     req.on("data", (chunk) => {
+      if (tooLarge) return;
       body += chunk;
+      if (body.length > 8192) {
+        tooLarge = true;
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Request body too large" }));
+      }
     });
     req.on("end", () => {
+      if (tooLarge) return;
       try {
         const parsed = JSON.parse(body || "{}") as { capKbps?: number };
         const cap = parsed.capKbps === 32 ? 32 : 64;

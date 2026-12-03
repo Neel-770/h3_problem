@@ -6,8 +6,8 @@
 import * as pdfjsLib from "pdfjs-dist";
 import { SlideQuality, SlideDataPayload } from "@lowcast/shared";
 
-// WHY: Configure PDF.js worker to enable asynchronous PDF page rendering in browser
-pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
+// WHY: Self-hosted PDF.js worker eliminates external CDN/CORS failures on localhost and Vercel
+pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 
 export interface SlidePage {
   index: number;
@@ -102,30 +102,36 @@ export async function processCanvasToSlide(
   sourceCanvas: HTMLCanvasElement,
   index: number,
 ): Promise<SlidePage> {
-  // 1. Lossless PNG render for teacher (never sent over wire) — zero compression blur
-  const localCanvas =
-    sourceCanvas.width >= 1920
+  // Exact 1:1 2560x1440 QHD canvas for razor-sharp PDF text & formulas
+  const qhdCanvas =
+    sourceCanvas.width === 2560 && sourceCanvas.height === 1440
       ? sourceCanvas
-      : fitImageToCanvas(sourceCanvas, 1920, 1080);
-  const localWebP = await canvasToPng(localCanvas);
+      : fitImageToCanvas(sourceCanvas, 2560, 1440);
 
-  // 2. High-definition student slide (1920x1080, WebP 0.86) for crisp PDF text & formulas
-  const hdCanvas =
-    sourceCanvas.width === 1920 && sourceCanvas.height === 1080
-      ? sourceCanvas
-      : fitImageToCanvas(sourceCanvas, 1920, 1080);
-  const fullWebP = await canvasToWebP(hdCanvas, 0.86);
+  // 1. Lossless PNG render for teacher (never sent over wire) — native 1440p clarity
+  const localWebP = await canvasToPng(qhdCanvas);
 
-  // 3. Readable 720p preview thumbnail (1280x720, WebP 0.55) so text is legible immediately
-  const previewCanvas = renderToResizedCanvas(hdCanvas, 1280, 720);
-  const previewWebP = await canvasToWebP(previewCanvas, 0.55);
+  // 2. Crisp-fast adaptive student full-res targeting <= 38 KB (~5s max at 58 kbps):
+  //    Try 1440p @ 0.80 -> 1080p @ 0.74 -> 900p @ 0.64 for heavy photo PDFs
+  let fullWebP = await canvasToWebP(qhdCanvas, 0.8);
+  const fhdCanvas = fitImageToCanvas(qhdCanvas, 1920, 1080);
+  if (fullWebP.byteLength > 38_000) {
+    fullWebP = await canvasToWebP(fhdCanvas, 0.74);
+  }
+  if (fullWebP.byteLength > 45_000) {
+    const midCanvas = fitImageToCanvas(fhdCanvas, 1600, 900);
+    fullWebP = await canvasToWebP(midCanvas, 0.64);
+  }
+
+  // 3. Sharp 1080p fast preview (1920x1080 @ 0.34 WebP, ~8-11 KB) so text edges stay crisp on preview
+  const previewWebP = await canvasToWebP(fhdCanvas, 0.34);
 
   return {
     index,
     previewWebP,
     fullWebP,
     localWebP,
-    aspectRatio: 1920 / 1080,
+    aspectRatio: 2560 / 1440,
   };
 }
 
@@ -139,24 +145,29 @@ export async function processImageFile(
 ): Promise<SlidePage> {
   const img = new Image();
   const url = URL.createObjectURL(file);
-  await new Promise((res, rej) => {
-    img.onload = res;
-    img.onerror = rej;
-    img.src = url;
-  });
-  URL.revokeObjectURL(url);
+  try {
+    await new Promise((res, rej) => {
+      img.onload = res;
+      img.onerror = rej;
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 
-  const fittedCanvas = fitImageToCanvas(img, 1920, 1080);
+  const fittedCanvas = fitImageToCanvas(img, 2560, 1440);
   return processCanvasToSlide(fittedCanvas, index);
 }
 
 /**
  * Converts a PDF file into an array of SlidePages.
- * WHY: Renders PDF vector glyphs at exact 1:1 target pixels on 1920x1080 (zero raster downscale blur).
+ * WHY: Renders PDF.js onto an exact viewport-sized canvas (avoiding pdf.js transform overrides),
+ * then places it 1:1 centered onto 1920x1080 without any resampling blur.
  */
 export async function processPdfFile(
   file: File,
   onProgress?: (current: number, total: number) => void,
+  startIndex = 0,
 ): Promise<SlidePage[]> {
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
@@ -174,22 +185,32 @@ export async function processPdfFile(
     );
     const viewport = page.getViewport({ scale: exactScale });
 
-    const canvas = document.createElement("canvas");
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext("2d")!;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, targetW, targetH);
+    // Render PDF page into its own exact viewport canvas so PDF.js setTransform never shifts/clips
+    const pageCanvas = document.createElement("canvas");
+    pageCanvas.width = Math.max(1, Math.round(viewport.width));
+    pageCanvas.height = Math.max(1, Math.round(viewport.height));
+    const pageCtx = pageCanvas.getContext("2d")!;
+    pageCtx.fillStyle = "#ffffff";
+    pageCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
 
-    const dx = Math.round((targetW - viewport.width) / 2);
-    const dy = Math.round((targetH - viewport.height) / 2);
-    ctx.save();
-    ctx.translate(dx, dy);
-    await (page.render as any)({ canvasContext: ctx, viewport, canvas })
-      .promise;
-    ctx.restore();
+    await (page.render as any)({
+      canvas: pageCanvas,
+      viewport,
+    }).promise;
 
-    pages.push(await processCanvasToSlide(canvas, i - 1));
+    // Composite 1:1 centered onto 1920x1080 without scaling
+    const stageCanvas = document.createElement("canvas");
+    stageCanvas.width = targetW;
+    stageCanvas.height = targetH;
+    const stageCtx = stageCanvas.getContext("2d")!;
+    stageCtx.fillStyle = "#ffffff";
+    stageCtx.fillRect(0, 0, targetW, targetH);
+
+    const dx = Math.round((targetW - pageCanvas.width) / 2);
+    const dy = Math.round((targetH - pageCanvas.height) / 2);
+    stageCtx.drawImage(pageCanvas, dx, dy);
+
+    pages.push(await processCanvasToSlide(stageCanvas, startIndex + i - 1));
   }
   return pages;
 }

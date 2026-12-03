@@ -22,6 +22,9 @@ export function normalizePoint(
   clientY: number,
 ): NormalizedPoint {
   const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { x: 0, y: 0 };
+  }
   const scaleX = 65535 / rect.width;
   const scaleY = 65535 / rect.height;
 

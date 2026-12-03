@@ -38,12 +38,10 @@ export class BandwidthGovernor {
     getSocketBufferedBytes?: () => number,
   ) {
     this.rateBytesPerSec = capBps / 8;
-    // Allow 250ms burst (2,000 B at 64 kbps) so 1024 B slide chunks + audio fit smoothly without exceeding 1s cap
-    this.maxBurstBytes = Math.max(
-      1200,
-      Math.round(this.rateBytesPerSec * 0.25),
-    );
-    this.tokens = this.maxBurstBytes;
+    // Keep idle burst compact (~40ms) so 1-second throughput stays strictly under the cap,
+    // while dynamically allowing head-of-line larger frames (e.g. 1416 B slide chunks) to earn tokens.
+    this.maxBurstBytes = Math.max(256, Math.round(this.rateBytesPerSec * 0.04));
+    this.tokens = 0;
     this.lastRefillMs = Date.now();
     this.onSend = onSend;
     this.getSocketBufferedBytes = getSocketBufferedBytes;
@@ -54,11 +52,20 @@ export class BandwidthGovernor {
    */
   public setCapBps(capBps: number): void {
     this.rateBytesPerSec = capBps / 8;
-    this.maxBurstBytes = Math.max(
-      1200,
-      Math.round(this.rateBytesPerSec * 0.25),
+    this.maxBurstBytes = Math.max(256, Math.round(this.rateBytesPerSec * 0.04));
+    this.tokens = Math.min(
+      this.tokens,
+      Math.max(this.maxBurstBytes, this.getHeadFrameBytes()),
     );
-    this.tokens = Math.min(this.tokens, this.maxBurstBytes);
+  }
+
+  private getHeadFrameBytes(): number {
+    for (let p = 0; p < 4; p++) {
+      if (this.queues[p].length > 0) {
+        return Math.min(this.queues[p][0].frame.byteLength, 65_536);
+      }
+    }
+    return 0;
   }
 
   /**
@@ -109,10 +116,27 @@ export class BandwidthGovernor {
       }
     }
 
-    // Bound slide backlog to prevent unbounded memory growth on severely congested sockets
-    if (prio === 3 && this.queues[3].length >= 400) {
-      this.queues[3].shift();
-      this.droppedFrames++;
+    // Bound slide backlog without leaving half-chunks of a slide orphaned
+    if (prio === 3 && this.queues[3].length >= 1200) {
+      const oldest = this.queues[3][0]?.frame;
+      if (oldest && oldest.byteLength >= 12) {
+        const dropSlideIdx = (oldest[9] << 8) | oldest[10];
+        const dropQuality = oldest[11];
+        for (let i = this.queues[3].length - 1; i >= 0; i--) {
+          const f = this.queues[3][i].frame;
+          if (
+            f.byteLength >= 12 &&
+            ((f[9] << 8) | f[10]) === dropSlideIdx &&
+            f[11] === dropQuality
+          ) {
+            this.queues[3].splice(i, 1);
+            this.droppedFrames++;
+          }
+        }
+      } else {
+        this.queues[3].shift();
+        this.droppedFrames++;
+      }
     }
 
     // Bound stale audio backlog (> 3s) if socket stalled completely
@@ -130,7 +154,8 @@ export class BandwidthGovernor {
     const elapsedMs = now - this.lastRefillMs;
     if (elapsedMs > 0) {
       const added = (elapsedMs * this.rateBytesPerSec) / 1000;
-      this.tokens = Math.min(this.maxBurstBytes, this.tokens + added);
+      const cap = Math.max(this.maxBurstBytes, this.getHeadFrameBytes());
+      this.tokens = Math.min(cap, this.tokens + added);
       this.lastRefillMs = now;
     }
   }

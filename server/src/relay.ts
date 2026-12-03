@@ -113,7 +113,12 @@ export class RelayServer {
   /**
    * Switches active bandwidth ceiling (64 kbps <-> 32 kbps) across server and all governors.
    */
-  public setBandwidthMode(capKbps: 64 | 32): void {
+  public setBandwidthMode(capKbps: 64 | 32, isAuto = false): void {
+    if (!isAuto) {
+      this.autoDegraded = false;
+      this.congestedTicks = 0;
+      this.clearTicks = 0;
+    }
     updateActiveConfig(
       capKbps === 32 ? LOW_BANDWIDTH_32K_CONFIG : DEFAULT_CONFIG,
     );
@@ -160,7 +165,7 @@ export class RelayServer {
         ActiveConfig.totalBandwidthCapBps > 32_000
       ) {
         this.autoDegraded = true;
-        this.setBandwidthMode(32);
+        this.setBandwidthMode(32, true);
         console.log(
           "[Relay] Auto-degraded to 32 kbps due to sustained student socket congestion",
         );
@@ -172,7 +177,7 @@ export class RelayServer {
         if (this.clearTicks >= 10) {
           this.autoDegraded = false;
           this.clearTicks = 0;
-          this.setBandwidthMode(64);
+          this.setBandwidthMode(64, true);
           console.log(
             "[Relay] Auto-recovered to 64 kbps after congestion cleared",
           );
@@ -182,10 +187,7 @@ export class RelayServer {
 
     // Release active student speaker floor if silent/disconnected > 1.8s
     for (const [roomCode, store] of this.stores.entries()) {
-      if (
-        store.activeSpeaker &&
-        now - store.activeSpeaker.lastVoiceAt > 1800
-      ) {
+      if (store.activeSpeaker && now - store.activeSpeaker.lastVoiceAt > 1800) {
         store.activeSpeaker = null;
         this.broadcastStudentStatuses(roomCode);
         this.sendRosterToTeachers(roomCode);
@@ -272,12 +274,23 @@ export class RelayServer {
     // Verify Supabase JWT asynchronously if supplied
     if (opts.token) {
       verifySupabaseToken(opts.token).then((verified) => {
-        if (!verified || ws.readyState !== WebSocket.OPEN) return;
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (!verified) {
+          if (isSupabaseAdminReady()) {
+            ws.close(4001, "Invalid authentication token");
+          }
+          return;
+        }
+        const prevKey = session.clientKey;
+        const prevRoom = session.roomCode;
         session.userId = verified.id;
         session.clientKey = verified.id;
         session.role = verified.role;
         if (verified.roomCode && !opts.roomCode) {
           session.roomCode = verified.roomCode;
+        }
+        if (session.clientKey !== prevKey || session.roomCode !== prevRoom) {
+          session.catchupDone = false;
         }
         if (session.role === "teacher") {
           session.admitted = true;
@@ -299,7 +312,13 @@ export class RelayServer {
       session.governor?.clear();
       this.clients.delete(session);
       const store = this.stores.get(session.roomCode);
-      if (store?.activeSpeaker?.key === session.clientKey) {
+      const hasOtherTab = Array.from(this.clients).some(
+        (c) =>
+          c.roomCode === session.roomCode &&
+          c.clientKey === session.clientKey &&
+          c.role === session.role,
+      );
+      if (!hasOtherTab && store?.activeSpeaker?.key === session.clientKey) {
         store.activeSpeaker = null;
         this.broadcastStudentStatuses(session.roomCode);
       }
@@ -394,14 +413,15 @@ export class RelayServer {
 
     for (const client of this.clients) {
       if (client.role !== "student" || client.roomCode !== roomCode) continue;
+      const prev = byKey.get(client.clientKey);
       byKey.set(client.clientKey, {
         id: client.clientKey,
         name: client.name,
         micAllowed: store.isMicAllowed(client.clientKey),
-        handRaised: client.handRaised,
-        admitted: client.admitted,
+        handRaised: Boolean(prev?.handRaised || client.handRaised),
+        admitted: Boolean(prev?.admitted || client.admitted),
         speaking: store.activeSpeaker?.key === client.clientKey,
-        kicked: client.kicked,
+        kicked: Boolean(prev?.kicked || client.kicked),
       });
     }
 
@@ -498,7 +518,12 @@ export class RelayServer {
       }
 
       if (session.role === "student") {
-        this.handleStudentMessage(session, header.type, header.timestamp, bytes.subarray(9));
+        this.handleStudentMessage(
+          session,
+          header.type,
+          header.timestamp,
+          bytes.subarray(9),
+        );
         return;
       }
 
@@ -581,10 +606,7 @@ export class RelayServer {
       const audio = decodeStudentAudio(payload);
       const now = Date.now();
 
-      if (
-        audio.codecId === AUDIO_CODEC_SILENT ||
-        audio.data.byteLength === 0
-      ) {
+      if (audio.codecId === AUDIO_CODEC_SILENT || audio.data.byteLength === 0) {
         if (
           store.activeSpeaker?.key === session.clientKey &&
           now - store.activeSpeaker.lastVoiceAt > 1200
@@ -628,7 +650,6 @@ export class RelayServer {
         timestamp,
         verifiedPayload,
       );
-      store.recordAndAssignSequence(outFrame);
 
       // Send to teacher(s) and other admitted students in the room
       for (const client of this.clients) {
@@ -641,11 +662,7 @@ export class RelayServer {
         if (client.role === "teacher") {
           client.ws.send(outFrame, { binary: true });
           client.bytesSent += outFrame.byteLength;
-        } else if (
-          client !== session &&
-          client.admitted &&
-          !client.kicked
-        ) {
+        } else if (client !== session && client.admitted && !client.kicked) {
           this.attachGovernor(client);
           client.governor!.enqueue(
             EventType.STUDENT_AUDIO,
@@ -748,6 +765,18 @@ export class RelayServer {
       }
       case ModerationAction.SET_ADMISSION_MODE: {
         store.requireApproval = cmd.enabled;
+        if (cmd.enabled) {
+          for (const client of this.clients) {
+            if (
+              client.role === "student" &&
+              client.roomCode === session.roomCode &&
+              client.admitted &&
+              !client.kicked
+            ) {
+              store.allowUser(client.clientKey);
+            }
+          }
+        }
         this.sendRosterToTeachers(session.roomCode);
         break;
       }
@@ -764,6 +793,9 @@ export class RelayServer {
     if (payload.byteLength < 3) return;
     const join = decodeJoin(payload);
 
+    const prevRoom = session.roomCode;
+    const prevKey = session.clientKey;
+
     // Only allow JOIN to set role if not locked by a verified Supabase token
     if (!session.userId) {
       session.role = join.role;
@@ -776,6 +808,9 @@ export class RelayServer {
     }
     if (join.displayName) {
       session.name = join.displayName;
+    }
+    if (session.roomCode !== prevRoom || session.clientKey !== prevKey) {
+      session.catchupDone = false;
     }
 
     if (session.role === "teacher") {

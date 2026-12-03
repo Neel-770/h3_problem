@@ -177,13 +177,14 @@ export function encodeDeltaPoints(
   lastPoint: NormalizedPoint,
   points: NormalizedPoint[],
 ): Uint8Array {
+  const clamped = points.length > 255 ? points.slice(0, 255) : points;
   const bytes: number[] = [];
-  bytes.push((strokeId >> 8) & 0xff, strokeId & 0xff, points.length & 0xff);
+  bytes.push((strokeId >> 8) & 0xff, strokeId & 0xff, clamped.length & 0xff);
 
   let curX = Math.round(lastPoint.x);
   let curY = Math.round(lastPoint.y);
 
-  for (const pt of points) {
+  for (const pt of clamped) {
     const tx = Math.round(pt.x);
     const ty = Math.round(pt.y);
     writeVarint(encodeZigZag(tx - curX), bytes);
@@ -272,7 +273,7 @@ export function decodeClear(buf: Uint8Array): ClearPayload {
  * WHY: Lightweight notification to switch presentation slide index.
  */
 export function encodeSlideChange(p: SlideChangePayload): Uint8Array {
-  const titleBytes = new TextEncoder().encode(p.slideId);
+  const titleBytes = new TextEncoder().encode(p.slideId).subarray(0, 255);
   const buf = new Uint8Array(5 + titleBytes.length);
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   view.setUint16(0, p.slideIndex, false);
@@ -292,6 +293,9 @@ export function decodeSlideChange(buf: Uint8Array): SlideChangePayload {
   const slideIndex = view.getUint16(0, false);
   const totalSlides = view.getUint16(2, false);
   const idLen = view.getUint8(4);
+  if (buf.byteLength < 5 + idLen) {
+    throw new Error("SlideChange slideId truncated");
+  }
   const slideId = new TextDecoder().decode(buf.subarray(5, 5 + idLen));
   return { slideIndex, totalSlides, slideId };
 }
@@ -489,7 +493,12 @@ export function encodeJoin(p: JoinPayload): Uint8Array {
 
   const hasIdentity = nameBytes.byteLength > 0 || idBytes.byteLength > 0;
   const len = hasIdentity
-    ? 4 + roomBytes.byteLength + 1 + nameBytes.byteLength + 1 + idBytes.byteLength
+    ? 4 +
+      roomBytes.byteLength +
+      1 +
+      nameBytes.byteLength +
+      1 +
+      idBytes.byteLength
     : roomBytes.byteLength > 0
       ? 4 + roomBytes.byteLength
       : 3;
@@ -534,7 +543,10 @@ export function decodeJoin(buf: Uint8Array): JoinPayload {
   if (buf.byteLength >= 4) {
     const roomLen = view.getUint8(3);
     offset = 4;
-    if (roomLen > 0 && buf.byteLength >= offset + roomLen) {
+    if (buf.byteLength < offset + roomLen) {
+      throw new Error("Join roomCode truncated");
+    }
+    if (roomLen > 0) {
       roomCode = dec.decode(buf.subarray(offset, offset + roomLen));
       offset += roomLen;
     }
@@ -543,13 +555,19 @@ export function decodeJoin(buf: Uint8Array): JoinPayload {
   const res: JoinPayload = { role, clientVersion, roomCode };
   if (offset < buf.byteLength) {
     const nameLen = buf[offset++];
-    if (nameLen > 0 && buf.byteLength >= offset + nameLen) {
+    if (buf.byteLength < offset + nameLen) {
+      throw new Error("Join displayName truncated");
+    }
+    if (nameLen > 0) {
       res.displayName = dec.decode(buf.subarray(offset, offset + nameLen));
       offset += nameLen;
     }
     if (offset < buf.byteLength) {
       const idLen = buf[offset++];
-      if (idLen > 0 && buf.byteLength >= offset + idLen) {
+      if (buf.byteLength < offset + idLen) {
+        throw new Error("Join clientId truncated");
+      }
+      if (idLen > 0) {
         res.clientId = dec.decode(buf.subarray(offset, offset + idLen));
       }
     }
@@ -699,6 +717,9 @@ export function decodeRosterUpdate(buf: Uint8Array): RosterUpdatePayload {
   const requireApproval = (roomFlags & 2) !== 0;
   const activeLen = buf[1];
   let offset = 2;
+  if (buf.byteLength < offset + activeLen + 3) {
+    throw new Error("RosterUpdate header truncated");
+  }
   const activeSpeakerId =
     activeLen > 0 ? dec.decode(buf.subarray(offset, offset + activeLen)) : "";
   offset += activeLen;
@@ -710,9 +731,15 @@ export function decodeRosterUpdate(buf: Uint8Array): RosterUpdatePayload {
   const participants: ParticipantInfo[] = [];
   for (let i = 0; i < count && offset < buf.byteLength; i++) {
     const idLen = buf[offset++];
+    if (buf.byteLength < offset + idLen + 1) {
+      throw new Error("RosterUpdate participant id truncated");
+    }
     const id = dec.decode(buf.subarray(offset, offset + idLen));
     offset += idLen;
     const nameLen = buf[offset++];
+    if (buf.byteLength < offset + nameLen + 1) {
+      throw new Error("RosterUpdate participant name truncated");
+    }
     const name = dec.decode(buf.subarray(offset, offset + nameLen));
     offset += nameLen;
     const flags = buf[offset++];
@@ -777,13 +804,24 @@ export function decodeStudentStatus(buf: Uint8Array): StudentStatusPayload {
   let offset = 0;
   const flags = buf[offset++];
   const yourIdLen = buf[offset++];
+  if (buf.byteLength < offset + yourIdLen + 2) {
+    throw new Error("StudentStatus yourId truncated");
+  }
   const yourId = dec.decode(buf.subarray(offset, offset + yourIdLen));
   offset += yourIdLen;
   const spIdLen = buf[offset++];
+  if (buf.byteLength < offset + spIdLen + 1) {
+    throw new Error("StudentStatus activeSpeakerId truncated");
+  }
   const activeSpeakerId = dec.decode(buf.subarray(offset, offset + spIdLen));
   offset += spIdLen;
   const spNameLen = buf[offset++];
-  const activeSpeakerName = dec.decode(buf.subarray(offset, offset + spNameLen));
+  if (buf.byteLength < offset + spNameLen) {
+    throw new Error("StudentStatus activeSpeakerName truncated");
+  }
+  const activeSpeakerName = dec.decode(
+    buf.subarray(offset, offset + spNameLen),
+  );
 
   return {
     yourId,
